@@ -202,13 +202,17 @@ sidecar next to its `.wav`, and `list_recordings()` picks it up on scan by
 matching filename. `RecordingInfo` gained a `transcript: Option<String>`
 field for this.
 
-**Model acquisition**: the default model (`ggml-base.en.bin`, ~148MB) is
-downloaded on demand — not bundled, not auto-fetched at every startup —
-streamed to a `.part` file and renamed into place only on success, so an
-interrupted download is never mistaken for a valid model.
-`get_model_status()` lets the UI show a "model missing" banner proactively;
-`download_model()` drives the download with throttled
-`model-download-progress` events.
+**Model acquisition**: release builds download and SHA-256-verify the default
+model (`ggml-base.en.bin`, ~148MB) before bundling it as a Tauri resource. On
+first launch, the app copies the resource into the writable app-data models
+directory. The separate model downloader remains as a recovery path for
+development builds and incomplete legacy installs; it validates the expected
+model size before replacing the final file.
+
+The Windows NSIS installer also embeds the WebView2 offline installer, so a
+new Windows laptop can install and launch without fetching the web runtime.
+The GitHub tag release workflow runs the same build hook and publishes the
+resulting self-contained installer.
 
 ## Text injection
 

@@ -44,8 +44,9 @@ the [Releases](../../releases) page and run it. Windows only for now (see
 ## Usage
 
 1. Launch OpenVoiceFlow — it lives in the system tray, no window opens.
-2. The first time you dictate, you'll be prompted to download the speech
-   model (~148MB, one-time, local from then on).
+2. The installer includes the local speech model (~148MB) and the offline
+   WebView2 runtime. They are installed locally, so first launch does not need
+   an internet connection or a separate model download.
 3. Hold `Ctrl+Space`, speak, release. The transcript is typed at your
    cursor a moment later.
 4. Right-click the tray icon (or the overlay itself) to open **Settings**
@@ -91,7 +92,8 @@ npm run dev      # launches the app in dev mode (hot-reloading frontend)
 npm run build    # type-checks and builds the frontend only
 ```
 
-To build a release installer:
+To build a release installer (downloads and verifies the speech model as part
+of the build, then includes it in the installer):
 
 ```sh
 cd apps/desktop

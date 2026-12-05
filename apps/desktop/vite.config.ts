@@ -9,6 +9,9 @@ const host = process.env.TAURI_DEV_HOST;
 
 // https://vite.dev/config/
 export default defineConfig(() => ({
+  // Tauri loads bundled pages from its app protocol, not the Vite dev server.
+  // Relative URLs keep JS, CSS, and public assets resolvable in the packaged app.
+  base: "./",
   plugins: [react(), tailwindcss()],
 
   // Two windows share this one frontend build: the floating overlay

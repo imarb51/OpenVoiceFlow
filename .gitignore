@@ -12,6 +12,8 @@ apps/desktop/src-tauri/gen/
 # Models (downloaded, not committed)
 models/*
 !models/.gitkeep
+apps/desktop/src-tauri/resources/models/*
+!apps/desktop/src-tauri/resources/models/.gitkeep
 
 # Editor
 .vscode/*

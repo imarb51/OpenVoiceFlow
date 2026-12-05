@@ -10,7 +10,8 @@ mod whisper_engine;
 mod worker;
 
 pub use model_manager::{
-    download_model, model_path, model_status, ModelDownloadGuard, ModelStatus,
+    download_model, install_bundled_model, model_path, model_status, ModelDownloadGuard,
+    ModelStatus,
 };
 pub use provider::test_connection;
 pub use whisper_engine::WhisperCppEngine;

@@ -284,6 +284,9 @@ pub fn run() {
             hotkeys::register(&handle, &hotkey_manager)?;
             app.manage(hotkey_manager);
 
+            if let Err(error) = speech::install_bundled_model(&handle, &models_dir(&handle)) {
+                log::error!("could not install bundled speech model: {error}");
+            }
             let whisper_engine = WhisperCppEngine::new(speech::model_path(&models_dir(&handle)));
             let speech_worker: SpeechWorkerHandle =
                 speech::spawn_worker(handle.clone(), whisper_engine);

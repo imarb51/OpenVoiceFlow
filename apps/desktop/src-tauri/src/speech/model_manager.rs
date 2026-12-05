@@ -6,11 +6,12 @@ use std::time::{Duration, Instant};
 
 use futures_util::StreamExt;
 use serde::Serialize;
-use tauri::{AppHandle, Emitter};
+use tauri::{AppHandle, Emitter, Manager};
 
 pub const MODEL_FILENAME: &str = "ggml-base.en.bin";
+pub const MODEL_SIZE_BYTES: u64 = 147_964_211;
 pub const MODEL_DOWNLOAD_URL: &str =
-    "https://huggingface.co/ggerganov/whisper.cpp/resolve/main/ggml-base.en.bin";
+    "https://huggingface.co/ggerganov/whisper.cpp/resolve/5359861c739e955e79d9a303bcbc70fb988958b1/ggml-base.en.bin";
 
 const PROGRESS_EMIT_INTERVAL: Duration = Duration::from_millis(200);
 
@@ -38,9 +39,49 @@ pub fn model_path(models_dir: &Path) -> PathBuf {
 pub fn model_status(models_dir: &Path) -> ModelStatus {
     let path = model_path(models_dir);
     ModelStatus {
-        available: path.is_file(),
+        available: is_valid_model(&path),
         path: path.display().to_string(),
     }
+}
+
+fn is_valid_model(path: &Path) -> bool {
+    path.metadata()
+        .map(|metadata| metadata.is_file() && metadata.len() == MODEL_SIZE_BYTES)
+        .unwrap_or(false)
+}
+
+/// Copies the installer-bundled model into the writable app-data directory.
+/// Returns false in development builds where no bundled resource is present.
+pub fn install_bundled_model(app: &AppHandle, models_dir: &Path) -> Result<bool, String> {
+    let destination = model_path(models_dir);
+    if is_valid_model(&destination) {
+        return Ok(true);
+    }
+
+    let source = match app.path().resolve(
+        "models/ggml-base.en.bin",
+        tauri::path::BaseDirectory::Resource,
+    ) {
+        Ok(path) if path.is_file() => path,
+        _ => return Ok(false),
+    };
+
+    if !is_valid_model(&source) {
+        return Err(
+            "The bundled speech model is incomplete or invalid. Reinstall OpenVoiceFlow.".into(),
+        );
+    }
+    std::fs::create_dir_all(models_dir).map_err(|e| e.to_string())?;
+    let part_path = destination.with_extension("part");
+    std::fs::copy(&source, &part_path).map_err(|e| e.to_string())?;
+    if destination.exists() {
+        std::fs::remove_file(&destination).map_err(|e| e.to_string())?;
+    }
+    if let Err(error) = std::fs::rename(&part_path, &destination) {
+        let _ = std::fs::remove_file(&part_path);
+        return Err(error.to_string());
+    }
+    Ok(true)
 }
 
 /// Guards against concurrent download attempts; managed as Tauri state
@@ -121,6 +162,16 @@ async fn download_model_inner(app: &AppHandle, models_dir: &Path) -> Result<(), 
     }
     drop(file);
 
+    if downloaded != MODEL_SIZE_BYTES {
+        let _ = std::fs::remove_file(&part_path);
+        return Err(format!(
+            "speech model download was incomplete ({downloaded} of {MODEL_SIZE_BYTES} bytes). Please try again."
+        ));
+    }
+
+    if final_path.exists() {
+        std::fs::remove_file(&final_path).map_err(|e| e.to_string())?;
+    }
     std::fs::rename(&part_path, &final_path).map_err(|e| e.to_string())?;
     Ok(())
 }
