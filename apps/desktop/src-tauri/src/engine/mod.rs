@@ -452,6 +452,7 @@ pub struct Engine {
     tasks: Mutex<Vec<TaskEntry>>,
     sequence: AtomicU64,
     capture: Mutex<Option<WindowTarget>>,
+    last_target: Mutex<Option<WindowTarget>>,
     recordings: Mutex<HashMap<String, WindowTarget>>,
 }
 pub type EngineHandle = Arc<Engine>;
@@ -484,6 +485,7 @@ impl Engine {
             tasks: Mutex::new(Vec::new()),
             sequence: AtomicU64::new(chrono::Utc::now().timestamp_millis() as u64),
             capture: Mutex::new(None),
+            last_target: Mutex::new(None),
             recordings: Mutex::new(HashMap::new()),
         });
         let owner = Arc::downgrade(&engine);
@@ -548,16 +550,29 @@ impl Engine {
         engine
     }
     pub fn capture_target(&self) {
-        *self.capture.lock().unwrap() = desktop::foreground();
+        let foreground = desktop::foreground().filter(|target| target.pid != std::process::id());
+        let target = {
+            let mut last_target = self.last_target.lock().unwrap();
+            if let Some(target) = foreground.as_ref() {
+                *last_target = Some(target.clone());
+            }
+            foreground.or_else(|| last_target.clone())
+        };
+        *self.capture.lock().unwrap() = target;
     }
     pub fn associate_recording(&self, path: String) {
-        if let Some(target) = self
-            .capture
-            .lock()
-            .unwrap()
-            .take()
-            .or_else(desktop::foreground)
-        {
+        let capture = self.capture.lock().unwrap().take();
+        let target = capture.or_else(|| {
+            self.last_target
+                .lock()
+                .unwrap()
+                .clone()
+                .or_else(|| {
+                    desktop::foreground().filter(|target| target.pid != std::process::id())
+                })
+        });
+        if let Some(target) = target {
+            *self.last_target.lock().unwrap() = Some(target.clone());
             self.recordings.lock().unwrap().insert(path, target);
         }
     }

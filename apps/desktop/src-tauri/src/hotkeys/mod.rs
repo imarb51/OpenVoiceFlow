@@ -6,6 +6,8 @@
 //! Ctrl-based combos can collide with OS/IME shortcuts (especially on macOS).
 
 use std::sync::{Arc, Mutex};
+use std::thread;
+use std::time::{Duration, Instant};
 
 use crate::audio::{AudioRecorderHandle, RecordingErrorPayload, RecordingState};
 use crate::{overlay, tray};
@@ -18,13 +20,23 @@ pub const FALLBACK_SHORTCUT: &str = "F8";
 
 pub struct HotkeyManager {
     shortcut: String,
+    hold_state: Arc<Mutex<HotkeyHoldState>>,
+}
+
+#[derive(Default)]
+struct HotkeyHoldState {
+    pressed: bool,
+    pending_start: bool,
 }
 
 pub type HotkeyManagerHandle = Arc<Mutex<HotkeyManager>>;
 
 impl HotkeyManager {
     pub fn new(shortcut: String) -> Self {
-        Self { shortcut }
+        Self {
+            shortcut,
+            hold_state: Arc::new(Mutex::new(HotkeyHoldState::default())),
+        }
     }
 
     pub fn shortcut(&self) -> &str {
@@ -101,9 +113,16 @@ pub fn set_shortcut(
 fn handle_shortcut_event(app: &AppHandle, event: ShortcutEvent) {
     log::debug!("hotkey event received: {:?}", event.state());
     let recorder = app.state::<AudioRecorderHandle>();
+    let hold_state = app
+        .state::<HotkeyManagerHandle>()
+        .lock()
+        .unwrap()
+        .hold_state
+        .clone();
 
     match event.state() {
         ShortcutState::Pressed => {
+            hold_state.lock().unwrap().pressed = true;
             let mut recorder = recorder.lock().unwrap();
             match recorder.state() {
                 RecordingState::Idle => {
@@ -150,10 +169,19 @@ fn handle_shortcut_event(app: &AppHandle, event: ShortcutEvent) {
                     );
                     drop(recorder);
                     overlay::schedule_hide(app);
+                    if state == RecordingState::FinalizingWav {
+                        let mut hold = hold_state.lock().unwrap();
+                        if hold.pressed && !hold.pending_start {
+                            hold.pending_start = true;
+                            drop(hold);
+                            start_when_finalized(app.clone(), hold_state.clone());
+                        }
+                    }
                 }
             }
         }
         ShortcutState::Released => {
+            hold_state.lock().unwrap().pressed = false;
             let mut recorder = recorder.lock().unwrap();
             if recorder.state() == RecordingState::Recording {
                 match recorder.stop() {
@@ -165,4 +193,57 @@ fn handle_shortcut_event(app: &AppHandle, event: ShortcutEvent) {
             overlay::schedule_hide(app);
         }
     }
+}
+
+/// A hotkey held during WAV finalization should start recording as soon as the
+/// previous file is ready, rather than dropping the user's next utterance.
+fn start_when_finalized(app: AppHandle, hold_state: Arc<Mutex<HotkeyHoldState>>) {
+    thread::spawn(move || {
+        let deadline = Instant::now() + Duration::from_secs(5);
+        while Instant::now() < deadline {
+            let mut hold = hold_state.lock().unwrap();
+            if !hold.pressed {
+                hold.pending_start = false;
+                return;
+            }
+
+            let recorder = app.state::<AudioRecorderHandle>();
+            let mut recorder = recorder.lock().unwrap();
+            match recorder.state() {
+                RecordingState::FinalizingWav => {
+                    drop(recorder);
+                    drop(hold);
+                    thread::sleep(Duration::from_millis(25));
+                }
+                RecordingState::Idle => {
+                    app.state::<crate::engine::EngineHandle>().capture_target();
+                    overlay::show(&app);
+                    let result = recorder.start(app.clone());
+                    hold.pending_start = false;
+                    drop(recorder);
+                    drop(hold);
+                    match result {
+                        Ok(()) => tray::set_recording_icon(&app, true),
+                        Err(error) => {
+                            log::error!("deferred recording start failed: {error}");
+                            let _ = app.emit(
+                                "recording-error",
+                                RecordingErrorPayload {
+                                    message: error.user_message(),
+                                },
+                            );
+                            overlay::schedule_hide(&app);
+                        }
+                    }
+                    return;
+                }
+                _ => {
+                    hold.pending_start = false;
+                    return;
+                }
+            }
+        }
+
+        hold_state.lock().unwrap().pending_start = false;
+    });
 }
