@@ -104,15 +104,14 @@ fn handle_shortcut_event(app: &AppHandle, event: ShortcutEvent) {
 
     match event.state() {
         ShortcutState::Pressed => {
-            // Showing the overlay even for a busy press makes a dropped
-            // invocation visible instead of looking like the global shortcut
-            // stopped working. A previous WAV can still be finalizing after
-            // the user releases the key.
-            overlay::show(app);
             let mut recorder = recorder.lock().unwrap();
             match recorder.state() {
                 RecordingState::Idle => {
+                    // Capture the foreground target before showing the
+                    // overlay; showing a native window can affect focus on
+                    // some Windows configurations.
                     app.state::<crate::engine::EngineHandle>().capture_target();
+                    overlay::show(app);
                     match recorder.start(app.clone()) {
                         Ok(()) => tray::set_recording_icon(app, true),
                         Err(e) => {
@@ -128,13 +127,25 @@ fn handle_shortcut_event(app: &AppHandle, event: ShortcutEvent) {
                         }
                     }
                 }
-                RecordingState::Recording => {}
+                RecordingState::Recording => overlay::show(app),
                 state => {
+                    // Make a dropped invocation visible instead of looking
+                    // like the global shortcut stopped working.
+                    overlay::show(app);
                     log::warn!("ignoring push-to-talk press while recorder is {state:?}");
+                    let message = match state {
+                        RecordingState::Initializing => {
+                            "The microphone is still opening. Try again in a moment."
+                        }
+                        RecordingState::FinalizingWav => {
+                            "The previous recording is still being saved. Try again in a moment."
+                        }
+                        _ => "The recorder is busy. Try again in a moment.",
+                    };
                     let _ = app.emit(
                         "recording-error",
                         RecordingErrorPayload {
-                            message: "The previous recording is still finishing. Try again in a moment.".into(),
+                            message: message.into(),
                         },
                     );
                     drop(recorder);
