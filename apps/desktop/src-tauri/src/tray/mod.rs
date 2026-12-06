@@ -81,20 +81,23 @@ fn toggle_recording(app: &AppHandle) {
     let mut recorder = recorder.lock().unwrap();
 
     match recorder.state() {
-        RecordingState::Idle => match recorder.start(app.clone()) {
-            Ok(()) => set_recording_icon(app, true),
-            Err(e) => {
-                log::error!("failed to start recording from tray: {e}");
-                let _ = app.emit(
-                    "recording-error",
-                    RecordingErrorPayload {
-                        message: e.user_message(),
-                    },
-                );
-                drop(recorder);
-                crate::overlay::schedule_hide(app);
+        RecordingState::Idle => {
+            crate::overlay::show(app);
+            match recorder.start(app.clone()) {
+                Ok(()) => set_recording_icon(app, true),
+                Err(e) => {
+                    log::error!("failed to start recording from tray: {e}");
+                    let _ = app.emit(
+                        "recording-error",
+                        RecordingErrorPayload {
+                            message: e.user_message(),
+                        },
+                    );
+                    drop(recorder);
+                    crate::overlay::schedule_hide(app);
+                }
             }
-        },
+        }
         RecordingState::Recording => match recorder.stop() {
             Ok(()) => set_recording_icon(app, false),
             Err(e) => log::error!("failed to stop recording from tray: {e}"),

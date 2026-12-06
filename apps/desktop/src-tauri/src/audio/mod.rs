@@ -57,7 +57,19 @@ impl AudioError {
             AudioError::Device(reason) if reason.contains("0x8889000A") => {
                 "Another application is using the microphone".to_string()
             }
-            AudioError::Device(_) => "Couldn't access the microphone".to_string(),
+            AudioError::Device(reason) if reason.contains("no input device available") => {
+                "No microphone input device was found. Check Windows Settings > System > Sound > Input.".to_string()
+            }
+            AudioError::Device(reason)
+                if reason.contains("0x80070005")
+                    || reason.to_ascii_lowercase().contains("access denied") =>
+            {
+                "Windows denied microphone access. Turn on Microphone access and Let desktop apps access your microphone in Privacy & security > Microphone.".to_string()
+            }
+            AudioError::Device(reason) if reason.contains("unsupported sample format:") => {
+                format!("The selected microphone format is not supported: {reason}")
+            }
+            AudioError::Device(reason) => format!("Microphone startup failed: {reason}"),
             AudioError::InvalidTransition(_) => "Already recording".to_string(),
             AudioError::Io(_) => "Couldn't save the recording".to_string(),
         }
@@ -123,8 +135,10 @@ impl AudioRecorder {
             *state = RecordingState::Initializing;
         }
 
-        std::fs::create_dir_all(&self.recordings_dir)
-            .map_err(|e| AudioError::Io(e.to_string()))?;
+        if let Err(error) = std::fs::create_dir_all(&self.recordings_dir) {
+            *self.state.lock().unwrap() = RecordingState::Idle;
+            return Err(AudioError::Io(error.to_string()));
+        }
         let filename = format!(
             "{}.wav",
             chrono::Local::now().format("%Y%m%d_%H%M%S%3f")
@@ -242,39 +256,17 @@ fn spawn_capture_thread(
         let sample_format = supported_config.sample_format();
         let stream_config: cpal::StreamConfig = supported_config.into();
 
-        let err_fn = |err| log::error!("cpal input stream error: {err}");
-
         let stream_result = match sample_format {
-            cpal::SampleFormat::F32 => device.build_input_stream(
-                &stream_config,
-                move |data: &[f32], _: &cpal::InputCallbackInfo| {
-                    let _ = raw_tx.try_send(data.to_vec());
-                },
-                err_fn,
-                None,
-            ),
-            cpal::SampleFormat::I16 => device.build_input_stream(
-                &stream_config,
-                move |data: &[i16], _: &cpal::InputCallbackInfo| {
-                    let converted: Vec<f32> =
-                        data.iter().map(|&s| s as f32 / i16::MAX as f32).collect();
-                    let _ = raw_tx.try_send(converted);
-                },
-                err_fn,
-                None,
-            ),
-            cpal::SampleFormat::U16 => device.build_input_stream(
-                &stream_config,
-                move |data: &[u16], _: &cpal::InputCallbackInfo| {
-                    let converted: Vec<f32> = data
-                        .iter()
-                        .map(|&s| (s as f32 - 32768.0) / 32768.0)
-                        .collect();
-                    let _ = raw_tx.try_send(converted);
-                },
-                err_fn,
-                None,
-            ),
+            cpal::SampleFormat::I8 => build_input_stream::<i8>(&device, &stream_config, raw_tx),
+            cpal::SampleFormat::I16 => build_input_stream::<i16>(&device, &stream_config, raw_tx),
+            cpal::SampleFormat::I32 => build_input_stream::<i32>(&device, &stream_config, raw_tx),
+            cpal::SampleFormat::I64 => build_input_stream::<i64>(&device, &stream_config, raw_tx),
+            cpal::SampleFormat::U8 => build_input_stream::<u8>(&device, &stream_config, raw_tx),
+            cpal::SampleFormat::U16 => build_input_stream::<u16>(&device, &stream_config, raw_tx),
+            cpal::SampleFormat::U32 => build_input_stream::<u32>(&device, &stream_config, raw_tx),
+            cpal::SampleFormat::U64 => build_input_stream::<u64>(&device, &stream_config, raw_tx),
+            cpal::SampleFormat::F32 => build_input_stream::<f32>(&device, &stream_config, raw_tx),
+            cpal::SampleFormat::F64 => build_input_stream::<f64>(&device, &stream_config, raw_tx),
             other => {
                 let _ = ready_tx.send(Err(format!("unsupported sample format: {other:?}")));
                 return;
@@ -303,6 +295,29 @@ fn spawn_capture_thread(
         // dropped on this same thread when the function returns.
         let _ = stop_rx.recv();
     })
+}
+
+fn build_input_stream<T>(
+    device: &cpal::Device,
+    config: &cpal::StreamConfig,
+    raw_tx: CbSender<Vec<f32>>,
+) -> Result<cpal::Stream, cpal::BuildStreamError>
+where
+    T: cpal::SizedSample + 'static,
+    f32: cpal::FromSample<T>,
+{
+    device.build_input_stream(
+        config,
+        move |data: &[T], _: &cpal::InputCallbackInfo| {
+            let converted = data
+                .iter()
+                .map(|&sample| <f32 as cpal::Sample>::from_sample(sample))
+                .collect();
+            let _ = raw_tx.try_send(converted);
+        },
+        |err| log::error!("cpal input stream error: {err}"),
+        None,
+    )
 }
 
 fn downmix_to_mono(interleaved: &[f32], channels: u16) -> Vec<f32> {
