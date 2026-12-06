@@ -4,6 +4,7 @@ on:
   push:
     branches:
       - "codex/offline-installer-package"
+      - "codex/fix-repeat-dictation-target"
     tags:
       - "v*"
   workflow_dispatch:
