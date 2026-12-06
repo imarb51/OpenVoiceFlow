@@ -104,23 +104,41 @@ fn handle_shortcut_event(app: &AppHandle, event: ShortcutEvent) {
 
     match event.state() {
         ShortcutState::Pressed => {
+            // Showing the overlay even for a busy press makes a dropped
+            // invocation visible instead of looking like the global shortcut
+            // stopped working. A previous WAV can still be finalizing after
+            // the user releases the key.
+            overlay::show(app);
             let mut recorder = recorder.lock().unwrap();
-            if recorder.state() == RecordingState::Idle {
-                app.state::<crate::engine::EngineHandle>().capture_target();
-                overlay::show(app);
-                match recorder.start(app.clone()) {
-                    Ok(()) => tray::set_recording_icon(app, true),
-                    Err(e) => {
-                        log::error!("failed to start recording: {e}");
-                        let _ = app.emit(
-                            "recording-error",
-                            RecordingErrorPayload {
-                                message: e.user_message(),
-                            },
-                        );
-                        drop(recorder);
-                        overlay::schedule_hide(app);
+            match recorder.state() {
+                RecordingState::Idle => {
+                    app.state::<crate::engine::EngineHandle>().capture_target();
+                    match recorder.start(app.clone()) {
+                        Ok(()) => tray::set_recording_icon(app, true),
+                        Err(e) => {
+                            log::error!("failed to start recording: {e}");
+                            let _ = app.emit(
+                                "recording-error",
+                                RecordingErrorPayload {
+                                    message: e.user_message(),
+                                },
+                            );
+                            drop(recorder);
+                            overlay::schedule_hide(app);
+                        }
                     }
+                }
+                RecordingState::Recording => {}
+                state => {
+                    log::warn!("ignoring push-to-talk press while recorder is {state:?}");
+                    let _ = app.emit(
+                        "recording-error",
+                        RecordingErrorPayload {
+                            message: "The previous recording is still finishing. Try again in a moment.".into(),
+                        },
+                    );
+                    drop(recorder);
+                    overlay::schedule_hide(app);
                 }
             }
         }

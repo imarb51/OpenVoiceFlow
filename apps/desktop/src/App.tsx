@@ -87,6 +87,10 @@ function App() {
   const [busy, setBusy] = useState(false);
   const [chatMessages, setChatMessages] = useState<ChatMessage[]>([]);
   const chatMessagesRef = useRef<ChatMessage[]>([]);
+  // Transcription jobs run serially and may finish after the next recording
+  // has already started. Keep the live capture authoritative so an older
+  // job cannot replace its waveform with the "Transcribing" state.
+  const activeRecordingPathRef = useRef<string | null>(null);
   const levelDecayRef = useRef<number | null>(null);
   const resultClearRef = useRef<number | null>(null);
   const errorClearRef = useRef<number | null>(null);
@@ -165,22 +169,29 @@ function App() {
   }, []);
 
   useEffect(() => {
-    const unlistenStarted = listen<RecordingStartedPayload>("recording-started", () => {
+    const unlistenStarted = listen<RecordingStartedPayload>("recording-started", ({ payload }) => {
+      activeRecordingPathRef.current = payload.path;
       showResult(null);
       setErrorMessage(null);
       setPhase("listening");
       setLevel(0);
     });
-    const unlistenStopped = listen<RecordingStoppedPayload>("recording-stopped", () => {
+    const unlistenStopped = listen<RecordingStoppedPayload>("recording-stopped", ({ payload }) => {
+      if (activeRecordingPathRef.current !== payload.path) return;
+      activeRecordingPathRef.current = null;
       setPhase("transcribing");
       setLevel(0);
     });
-    const unlistenTranscriptionStarted = listen<TranscriptionStartedPayload>("transcription-started", () => setPhase("transcribing"));
+    const unlistenTranscriptionStarted = listen<TranscriptionStartedPayload>("transcription-started", () => {
+      if (activeRecordingPathRef.current === null) setPhase("transcribing");
+    });
     const unlistenTranscriptionCompleted = listen<TranscriptionCompletedPayload>("transcription-completed", ({ payload }) => {
+      if (activeRecordingPathRef.current !== null) return;
       setPhase("idle");
       showResult(payload.transcript.trim() || "No speech recognized", payload.transcript.trim() ? "transcript" : "notice");
     });
     const unlistenTranscriptionFailed = listen<TranscriptionFailedPayload>("transcription-failed", ({ payload }) => {
+      if (activeRecordingPathRef.current !== null) return;
       setPhase("idle");
       showResult(`Transcription failed · ${payload.error}`, "notice");
     });
