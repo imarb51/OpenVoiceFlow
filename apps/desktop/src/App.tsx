@@ -179,6 +179,7 @@ function App() {
     const unlistenStopped = listen<RecordingStoppedPayload>("recording-stopped", ({ payload }) => {
       if (activeRecordingPathRef.current !== payload.path) return;
       activeRecordingPathRef.current = null;
+      setErrorMessage(null);
       setPhase("transcribing");
       setLevel(0);
     });

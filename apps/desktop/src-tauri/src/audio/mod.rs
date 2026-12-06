@@ -30,7 +30,6 @@ pub enum RecordingState {
     Idle,
     Initializing,
     Recording,
-    Stopping,
     FinalizingWav,
 }
 
@@ -207,7 +206,10 @@ impl AudioRecorder {
             if *state != RecordingState::Recording {
                 return Err(AudioError::InvalidTransition(*state));
             }
-            *state = RecordingState::Stopping;
+            // Enter finalization before closing the capture stream. The WAV
+            // worker can drain and finish while we join the capture thread;
+            // setting this state after join could overwrite its final Idle.
+            *state = RecordingState::FinalizingWav;
         }
 
         if let Some(tx) = self.stop_tx.take() {
@@ -217,7 +219,6 @@ impl AudioRecorder {
             let _ = handle.join();
         }
 
-        *self.state.lock().unwrap() = RecordingState::FinalizingWav;
         // Dropping the handle without joining lets the worker finish in the
         // background; it owns the app handle it needs to emit completion.
         self.worker_thread = None;
