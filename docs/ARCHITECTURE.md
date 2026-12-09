@@ -222,6 +222,11 @@ with the recording at hotkey press. The engine runs observe → model decision �
 validation → execution → fresh observation until completed, paused, or failed.
 Application discovery reads Start Menu shortcuts, App Paths registrations, and
 packaged-app registrations; custom paths are persisted in `engine-config.json`.
+`engine/catalog.rs` runs that (PowerShell) scan once in the background at
+startup, caches the result in `app-catalog.json`, and refreshes it in the
+background when it is older than 10 minutes. Tasks use the cached list; only a
+task that arrives before any list exists waits for the first scan. Scan
+failures are logged and reported by the Setup health check.
 
 Observations have temporary control IDs, window PID/handle, physical geometry,
 and DPI scale. Input validates window identity, focus and geometry. Catalog and
@@ -282,6 +287,23 @@ shows the context menu (Start/Stop Recording, Settings…, Quit) — driven by
 `TrayIconBuilder::on_tray_icon_event` matching `TrayIconEvent::Click {
 button: MouseButton::Left, button_state: MouseButtonState::Up, .. }`, with
 `show_menu_on_left_click(false)` so the two don't conflict.
+
+## Health checks, logging and diagnostics
+
+`diagnostics.rs` reports microphone, speech model, AI provider and app-catalog
+status with a plain-language fix for each problem. Settings → Setup shows them
+(and opens automatically at startup when any check is an error), lets the user
+pick the input device (`config.json` → `input_device`; a disconnected device
+falls back to the Windows default) and runs a short level test
+(`audio::measure_input_level`). The audio worker records each recording's peak
+level; a recording below `audio::SILENT_PEAK` is reported to the overlay as
+`recording-silent` instead of being transcribed. `WhisperCppEngine` boosts quiet
+(non-silent) audio up to 20x before transcription.
+
+Logs go to the app log directory through `tauri-plugin-log` (rotating file plus
+stderr); a panic hook logs panics before the release build aborts. "Copy
+diagnostics" builds a text report of checks, devices, provider (never the key)
+and the last 80 log lines, with the user's profile path redacted.
 
 ## App data paths
 

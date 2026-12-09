@@ -53,8 +53,12 @@ impl SpeechEngine for WhisperCppEngine {
             .as_ref()
             .expect("context is Some after initialize()");
 
-        let samples =
+        let mut samples =
             read_wav_as_f32_mono(wav_path).map_err(|e| SpeechError::TranscribeFailed(e.to_string()))?;
+        let gain = normalize_quiet_audio(&mut samples);
+        if gain > 1.0 {
+            log::info!("boosted quiet recording by {gain:.1}x before transcription");
+        }
 
         let mut state = context
             .create_state()
@@ -123,4 +127,47 @@ fn read_wav_as_f32_mono(path: &Path) -> Result<Vec<f32>, hound::Error> {
     };
 
     Ok(samples)
+}
+
+/// Quiet laptop microphones can record speech so softly that Whisper marks it
+/// as non-speech and drops it. Raise the level of quiet (but not silent)
+/// recordings so their loudest sample reaches `TARGET_PEAK`, with the boost
+/// capped at `MAX_GAIN` so background hiss is not turned into "speech".
+/// Returns the gain applied (1.0 when unchanged).
+fn normalize_quiet_audio(samples: &mut [f32]) -> f32 {
+    const TARGET_PEAK: f32 = 0.5;
+    const MAX_GAIN: f32 = 20.0;
+    let peak = samples.iter().fold(0.0f32, |peak, s| peak.max(s.abs()));
+    if crate::audio::is_silent(peak) || peak >= TARGET_PEAK {
+        return 1.0;
+    }
+    let gain = (TARGET_PEAK / peak).min(MAX_GAIN);
+    for sample in samples.iter_mut() {
+        *sample = (*sample * gain).clamp(-1.0, 1.0);
+    }
+    gain
+}
+
+#[cfg(test)]
+mod tests {
+    use super::normalize_quiet_audio;
+
+    #[test]
+    fn quiet_audio_is_boosted_to_target_peak() {
+        let mut samples = vec![0.05, -0.1, 0.02];
+        let gain = normalize_quiet_audio(&mut samples);
+        assert!((gain - 5.0).abs() < 1e-4);
+        assert!((samples[1] + 0.5).abs() < 1e-4);
+    }
+
+    #[test]
+    fn boost_is_capped_and_silence_untouched() {
+        let mut quiet = vec![0.001, -0.001];
+        assert_eq!(normalize_quiet_audio(&mut quiet), 20.0);
+        let mut silent = vec![0.0, 0.0001];
+        assert_eq!(normalize_quiet_audio(&mut silent), 1.0);
+        assert_eq!(silent, vec![0.0, 0.0001]);
+        let mut loud = vec![0.9, -0.2];
+        assert_eq!(normalize_quiet_audio(&mut loud), 1.0);
+    }
 }

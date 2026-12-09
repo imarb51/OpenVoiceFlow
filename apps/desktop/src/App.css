@@ -516,6 +516,7 @@ textarea {
   transition: background 120ms ease, box-shadow 120ms ease;
 }
 .settings-tab--active .settings-nav-mark { background: #9bb3c9; box-shadow: 0 0 8px #819bb633; }
+.settings-nav-mark--alert, .settings-tab--active .settings-nav-mark--alert { background: #d97706; box-shadow: 0 0 8px #d9770655; }
 .settings-sidebar-foot { margin: auto 5px 0; padding-top: 16px; color: #65717a; font-size: 10px; }
 .settings-main {
   display: flex;

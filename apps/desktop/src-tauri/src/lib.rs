@@ -1,6 +1,7 @@
 mod ai_config;
 mod audio;
 mod config;
+mod diagnostics;
 mod engine;
 mod hotkeys;
 mod injection;
@@ -13,7 +14,7 @@ use hotkeys::{HotkeyManager, HotkeyManagerHandle};
 use speech::{ModelDownloadGuard, ModelStatus, SpeechWorkerHandle, WhisperCppEngine};
 use std::path::PathBuf;
 use std::sync::{Arc, Mutex};
-use tauri::{Listener, Manager};
+use tauri::{Emitter, Listener, Manager};
 
 fn recordings_dir(app: &tauri::AppHandle) -> PathBuf {
     app.path()
@@ -32,6 +33,73 @@ fn models_dir(app: &tauri::AppHandle) -> PathBuf {
 #[tauri::command]
 fn list_audio_devices() -> Vec<String> {
     audio::list_input_devices()
+}
+
+#[tauri::command]
+fn get_default_input_device() -> Option<String> {
+    audio::default_input_device_name()
+}
+
+#[tauri::command]
+fn get_input_device(app: tauri::AppHandle) -> Result<Option<String>, String> {
+    let dir = app.path().app_data_dir().map_err(|e| e.to_string())?;
+    Ok(config::load(&dir).input_device)
+}
+
+/// Chooses the microphone (`None` = follow the Windows default) and saves it.
+#[tauri::command]
+fn set_input_device(app: tauri::AppHandle, device: Option<String>) -> Result<(), String> {
+    let device = device.filter(|name| !name.trim().is_empty());
+    let dir = app.path().app_data_dir().map_err(|e| e.to_string())?;
+    config::update(&dir, |config| config.input_device = device.clone()).map_err(|e| e.to_string())?;
+    app.state::<AudioRecorderHandle>()
+        .lock()
+        .unwrap()
+        .set_input_device(device);
+    Ok(())
+}
+
+/// Listens to a microphone for a moment and reports how loud it was.
+#[tauri::command]
+async fn test_microphone(
+    app: tauri::AppHandle,
+    device: Option<String>,
+) -> Result<audio::InputLevel, String> {
+    if app.state::<AudioRecorderHandle>().lock().unwrap().state() != audio::RecordingState::Idle {
+        return Err("Finish the current recording first".into());
+    }
+    let device = device.filter(|name| !name.trim().is_empty());
+    tauri::async_runtime::spawn_blocking(move || {
+        audio::measure_input_level(device, std::time::Duration::from_millis(MIC_TEST_MS))
+    })
+    .await
+    .map_err(|e| e.to_string())?
+    .map_err(|e| e.user_message())
+}
+
+#[tauri::command]
+async fn run_health_check(app: tauri::AppHandle) -> Result<Vec<diagnostics::HealthCheck>, String> {
+    tauri::async_runtime::spawn_blocking(move || diagnostics::health_checks(&app))
+        .await
+        .map_err(|e| e.to_string())
+}
+
+#[tauri::command]
+fn refresh_app_catalog(app: tauri::AppHandle) {
+    app.state::<engine::catalog::AppCatalogHandle>()
+        .refresh_in_background();
+}
+
+#[tauri::command]
+async fn get_diagnostics(app: tauri::AppHandle) -> Result<String, String> {
+    tauri::async_runtime::spawn_blocking(move || diagnostics::report(&app))
+        .await
+        .map_err(|e| e.to_string())
+}
+
+#[tauri::command]
+fn open_logs_folder(app: tauri::AppHandle) -> Result<(), String> {
+    diagnostics::open_logs_folder(&app)
 }
 
 #[tauri::command]
@@ -203,17 +271,64 @@ fn save_engine_config(
     engine::config::save(&app, config)
 }
 
-/// Mirrors the JSON shape of the (private) `RecordingStoppedPayload` emitted
-/// by `audio::run_worker` — decoding the event's wire format, not reaching
-/// into `audio`'s internals.
+/// How long the setup screen's microphone test listens.
+const MIC_TEST_MS: u64 = 2500;
+
+/// Mirrors the JSON shape of the (private) recording payloads emitted by
+/// `audio` — decoding the event's wire format, not reaching into `audio`'s
+/// internals. `recording-started` carries only `path`.
 #[derive(serde::Deserialize)]
 struct RecordingStoppedEvent {
     path: String,
+    #[serde(default)]
+    peak: Option<f32>,
+    #[serde(default)]
+    device: Option<String>,
+}
+
+#[derive(serde::Serialize, Clone)]
+struct RecordingSilentPayload {
+    recording_path: String,
+    message: String,
+}
+
+fn silent_recording_message(device: Option<&str>) -> String {
+    let device = device
+        .map(|name| format!(" from \"{name}\""))
+        .unwrap_or_default();
+    format!(
+        "No sound reached OpenVoiceFlow{device}. Check that the microphone isn't muted, \
+         that the right one is chosen in Settings › Setup, and that Windows lets desktop apps \
+         use it (Settings › Privacy & security › Microphone)."
+    )
 }
 
 #[cfg_attr(mobile, tauri::mobile_entry_point)]
 pub fn run() {
-    env_logger::Builder::from_env(env_logger::Env::default().default_filter_or("info")).init();
+    // Release builds have no console, so stderr logging alone is invisible on
+    // users' machines. Log to a rotating file in the app log directory
+    // (%LOCALAPPDATA%\com.openvoiceflow.app\logs on Windows) as well.
+    let log_plugin = tauri_plugin_log::Builder::new()
+        .clear_targets()
+        .targets([
+            tauri_plugin_log::Target::new(tauri_plugin_log::TargetKind::LogDir {
+                file_name: Some(diagnostics::LOG_FILE_STEM.into()),
+            }),
+            tauri_plugin_log::Target::new(tauri_plugin_log::TargetKind::Stderr),
+        ])
+        .level(log::LevelFilter::Info)
+        .max_file_size(2_000_000)
+        .rotation_strategy(tauri_plugin_log::RotationStrategy::KeepSome(3))
+        .build();
+
+    // Release builds abort on panic; record the panic first so the log file
+    // explains a crash instead of the app silently disappearing.
+    let default_panic_hook = std::panic::take_hook();
+    std::panic::set_hook(Box::new(move |info| {
+        log::error!("panic: {info}");
+        log::logger().flush();
+        default_panic_hook(info);
+    }));
 
     tauri::Builder::default()
         // Must be the first plugin registered. Without it, launching the app
@@ -226,10 +341,19 @@ pub fn run() {
             overlay::show(app);
             overlay::schedule_hide(app);
         }))
+        .plugin(log_plugin)
         .plugin(tauri_plugin_opener::init())
         .plugin(tauri_plugin_global_shortcut::Builder::new().build())
         .invoke_handler(tauri::generate_handler![
             list_audio_devices,
+            get_default_input_device,
+            get_input_device,
+            set_input_device,
+            test_microphone,
+            run_health_check,
+            refresh_app_catalog,
+            get_diagnostics,
+            open_logs_folder,
             get_recordings_dir,
             list_recordings,
             delete_recording,
@@ -255,15 +379,35 @@ pub fn run() {
         ])
         .setup(|app| {
             let handle = app.handle().clone();
+            let app_data_dir = handle
+                .path()
+                .app_data_dir()
+                .expect("failed to resolve app data dir");
+            let persisted_config = config::load(&app_data_dir);
+            log::info!(
+                "OpenVoiceFlow {} starting; data in {}",
+                handle.package_info().version,
+                app_data_dir.display()
+            );
 
-            let recorder: AudioRecorderHandle =
-                Arc::new(Mutex::new(AudioRecorder::new(recordings_dir(&handle))));
+            let mut audio_recorder = AudioRecorder::new(recordings_dir(&handle));
+            audio_recorder.set_input_device(persisted_config.input_device.clone());
+            let recorder: AudioRecorderHandle = Arc::new(Mutex::new(audio_recorder));
             app.manage(recorder);
 
             tray::build(&handle)?;
 
             app.manage(overlay::OverlayState::default());
-            app.manage(engine::Engine::start(handle.clone()));
+
+            // Scan installed apps once in the background instead of on every
+            // voice command; the cached list is used meanwhile.
+            if let Err(e) = std::fs::create_dir_all(&app_data_dir) {
+                log::error!("could not create app data dir: {e}");
+            }
+            let catalog = engine::catalog::AppCatalog::new(app_data_dir.join("app-catalog.json"));
+            catalog.refresh_in_background();
+            app.manage(catalog.clone());
+            app.manage(engine::Engine::start(handle.clone(), catalog));
             let capture_app = handle.clone();
             handle.listen("recording-started", move |event| {
                 if let Ok(payload) = serde_json::from_str::<RecordingStoppedEvent>(event.payload())
@@ -274,11 +418,6 @@ pub fn run() {
                 }
             });
 
-            let app_data_dir = handle
-                .path()
-                .app_data_dir()
-                .expect("failed to resolve app data dir");
-            let persisted_config = config::load(&app_data_dir);
             let hotkey_manager: HotkeyManagerHandle =
                 Arc::new(Mutex::new(HotkeyManager::new(persisted_config.hotkey)));
             hotkeys::register(&handle, &hotkey_manager)?;
@@ -296,11 +435,29 @@ pub fn run() {
             // Decoupled from `audio`: rather than audio/mod.rs knowing about
             // transcription, it just emits `recording-stopped` as it always
             // has, and this listener bridges to the speech worker.
+            let stopped_app = handle.clone();
             handle.listen("recording-stopped", move |event| {
                 let Ok(payload) = serde_json::from_str::<RecordingStoppedEvent>(event.payload())
                 else {
                     return;
                 };
+                // Pure silence means Windows (privacy settings), a muted or
+                // wrong device blocked the sound. Say so instead of running
+                // Whisper and reporting "No speech recognized".
+                if payload.peak.is_some_and(audio::is_silent) {
+                    stopped_app
+                        .state::<engine::EngineHandle>()
+                        .forget_recording(&payload.path);
+                    let _ = stopped_app.emit(
+                        "recording-silent",
+                        RecordingSilentPayload {
+                            recording_path: payload.path,
+                            message: silent_recording_message(payload.device.as_deref()),
+                        },
+                    );
+                    overlay::schedule_hide(&stopped_app);
+                    return;
+                }
                 if let Err(e) = speech_worker.enqueue(PathBuf::from(payload.path)) {
                     log::error!("failed to enqueue transcription job: {e}");
                 }
@@ -310,6 +467,30 @@ pub fn run() {
             // then let the usual idle timer fade it if untouched.
             overlay::show(&handle);
             overlay::schedule_hide(&handle);
+
+            // On a fresh or broken install, open Settings on the Setup tab so
+            // the user sees what to fix instead of a silent failure.
+            let health_app = handle.clone();
+            tauri::async_runtime::spawn(async move {
+                let check_app = health_app.clone();
+                let Ok(checks) = tauri::async_runtime::spawn_blocking(move || {
+                    diagnostics::health_checks(&check_app)
+                })
+                .await
+                else {
+                    return;
+                };
+                for check in &checks {
+                    if check.status != diagnostics::CheckStatus::Ok {
+                        log::warn!("health check {}: {:?} — {}", check.id, check.status, check.detail);
+                    }
+                }
+                if diagnostics::has_errors(&checks) {
+                    if let Err(e) = overlay::open_settings_window(&health_app) {
+                        log::error!("could not open settings for setup: {e}");
+                    }
+                }
+            });
 
             Ok(())
         })

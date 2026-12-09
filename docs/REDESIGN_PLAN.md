@@ -1,6 +1,8 @@
 # OpenVoiceFlow redesign plan
 
-Status: proposal for review. Nothing in this document is implemented yet.
+Status: Phase 1 in progress (CI, logging, health checks, setup screen,
+microphone choice and test, silent-audio handling, app catalog cache). Later
+phases are proposals.
 
 ## 1. Goal
 

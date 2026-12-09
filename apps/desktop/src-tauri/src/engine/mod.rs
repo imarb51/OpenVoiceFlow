@@ -1,3 +1,4 @@
+pub mod catalog;
 pub mod config;
 pub mod desktop;
 pub mod intent;
@@ -476,7 +477,7 @@ impl Brain for FixedBrain {
     }
 }
 impl Engine {
-    pub fn start(app: tauri::AppHandle) -> EngineHandle {
+    pub fn start(app: tauri::AppHandle, catalog: catalog::AppCatalogHandle) -> EngineHandle {
         let (tx, rx) = mpsc::channel::<Job>();
         let engine = Arc::new(Self {
             app: app.clone(),
@@ -501,8 +502,8 @@ impl Engine {
                         return Err("Cancelled".into());
                     }
                     let config = config::load(&app)?;
-                    control.update("starting", "Discovering applications", None, 0);
-                    let apps = desktop::discover(&config.applications);
+                    control.update("starting", "Preparing", None, 0);
+                    let apps = catalog.apps(&config.applications);
                     let mut desktop = desktop::NativeDesktop::new(apps, job.cancel.clone())?;
                     let route = intent::route(&job.transcript, &desktop.catalog());
                     let mut brain: Box<dyn Brain> = match route {
@@ -560,6 +561,10 @@ impl Engine {
         {
             self.recordings.lock().unwrap().insert(path, target);
         }
+    }
+    /// Drops the window captured for a recording that will not be transcribed.
+    pub fn forget_recording(&self, path: &str) {
+        self.recordings.lock().unwrap().remove(path);
     }
     pub fn submit_recording(&self, path: &str, transcript: String) -> Result<u64, String> {
         let target = self

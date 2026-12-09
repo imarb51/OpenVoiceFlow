@@ -2,15 +2,18 @@ import { useCallback, useEffect, useRef, useState } from "react";
 import { invoke } from "@tauri-apps/api/core";
 import { listen } from "@tauri-apps/api/event";
 import "./App.css";
+import { SETUP_UPDATED_EVENT } from "./types";
 import EnginePanel from "./EnginePanel";
+import SetupPanel from "./SetupPanel";
 import type {
+  HealthCheck,
   ModelDownloadFailedPayload,
   ModelDownloadProgressPayload,
   ModelStatus,
   RecordingInfo,
 } from "./types";
 
-type Tab = "hotkey" | "transcripts";
+type Tab = "setup" | "hotkey" | "transcripts";
 type AiProvider = "jev" | "ollama" | "open_ai" | "gemini" | "anthropic" | "xai" | "groq" | "open_router";
 
 interface AiSettings {
@@ -619,7 +622,14 @@ function ModelBanner() {
 }
 
 function SettingsApp() {
-  const [tab, setTab] = useState<Tab | "ai" | "engine">("hotkey");
+  const [tab, setTab] = useState<Tab | "ai" | "engine">("setup");
+  const [setupProblems, setSetupProblems] = useState(false);
+  useEffect(() => {
+    const subscription = listen<HealthCheck[]>(SETUP_UPDATED_EVENT, ({ payload }) => {
+      setSetupProblems(payload.some(check => check.status === "error"));
+    });
+    return () => { void subscription.then(unlisten => unlisten()); };
+  }, []);
   useEffect(() => {
     const subscription = listen("engine-needs-attention", () => setTab("engine"));
     invoke<import("./EnginePanel").EngineTask[]>("get_engine_tasks").then(tasks => {
@@ -629,6 +639,7 @@ function SettingsApp() {
   }, []);
 
   const sectionLabels: Record<Tab | "ai" | "engine", string> = {
+    setup: "Setup",
     hotkey: "Hotkey",
     ai: "AI Provider",
     engine: "Engine",
@@ -656,6 +667,7 @@ function SettingsApp() {
           <nav className="settings-tabs" aria-label="Settings sections">
             {(
               [
+                ["setup", "Setup"],
                 ["hotkey", "Hotkey"],
                 ["ai", "AI Provider"],
                 ["engine", "Engine"],
@@ -669,7 +681,7 @@ function SettingsApp() {
                 aria-current={tab === value ? "page" : undefined}
                 className={`settings-tab ${tab === value ? "settings-tab--active" : ""}`}
               >
-                <span className={`settings-nav-mark settings-nav-mark--${value}`} aria-hidden="true" />
+                <span className={`settings-nav-mark settings-nav-mark--${value} ${value === "setup" && setupProblems ? "settings-nav-mark--alert" : ""}`} aria-hidden="true" />
                 {label}
               </button>
             ))}
@@ -682,7 +694,7 @@ function SettingsApp() {
           <div className="settings-panel">
             <ModelBanner />
             <div className="settings-content">
-              {tab === "hotkey" ? <HotkeyTab /> : tab === "ai" ? <AiProviderTab /> : tab === "engine" ? <EnginePanel /> : <TranscriptsTab />}
+              {tab === "setup" ? <SetupPanel onNavigate={setTab} /> : tab === "hotkey" ? <HotkeyTab /> : tab === "ai" ? <AiProviderTab /> : tab === "engine" ? <EnginePanel /> : <TranscriptsTab />}
             </div>
           </div>
         </section>

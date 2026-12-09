@@ -62,3 +62,28 @@ export interface CommandStatusPayload {
   action: string | null;
   message: string;
 }
+
+export interface RecordingSilentPayload {
+  recording_path: string;
+  message: string;
+}
+
+export type CheckStatus = "ok" | "warning" | "error" | "pending";
+
+export interface HealthCheck {
+  id: string;
+  label: string;
+  status: CheckStatus;
+  detail: string;
+  fix: string | null;
+}
+
+export interface InputLevel {
+  device: string;
+  peak: number;
+  rms: number;
+  silent: boolean;
+}
+
+/** Emitted by the Settings window after a health re-check. */
+export const SETUP_UPDATED_EVENT = "setup-updated";

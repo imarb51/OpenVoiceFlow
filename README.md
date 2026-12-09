@@ -52,6 +52,24 @@ the [Releases](../../releases) page and run it. Windows only for now (see
 4. Right-click the tray icon (or the overlay itself) to open **Settings**
    and change the hotkey or review past transcripts.
 
+### Setup and troubleshooting
+
+**Settings → Setup** checks everything OpenVoiceFlow needs: a microphone, the
+speech model, an AI provider with its key, and the installed-apps list. It opens
+automatically when something is missing. From there you can choose which
+microphone to use, run a 2.5-second microphone test, copy a diagnostics report
+(no transcripts or API keys), and open the logs folder.
+
+If dictation hears nothing on a new computer, run the microphone test. Windows
+can block desktop apps from the microphone without reporting an error; turn on
+both *Microphone access* and *Let desktop apps access your microphone* in
+Windows Settings → Privacy & security → Microphone. Recordings with no sound
+at all are reported in the overlay instead of being transcribed, and quiet
+recordings are boosted before transcription.
+
+Logs are written to `%LOCALAPPDATA%\com.openvoiceflow.app\logs\openvoiceflow.log`
+(rotated at 2 MB, last 3 kept).
+
 Open **Settings → AI Provider** and select Ollama, OpenAI, Anthropic, xAI, or
 Groq. Ollama connects to `http://localhost:11434` and needs no API key; enter a
 model name available from `ollama list`. Hosted providers need a model supporting

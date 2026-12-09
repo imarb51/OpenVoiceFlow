@@ -24,6 +24,16 @@ const RESAMPLE_CHUNK_SIZE: usize = 1024;
 const LEVEL_EMIT_INTERVAL: Duration = Duration::from_millis(75);
 const CAPTURE_CHANNEL_CAPACITY: usize = 64;
 const DEVICE_READY_TIMEOUT: Duration = Duration::from_secs(5);
+/// A recording whose loudest sample stays below this (about -66 dBFS) carried
+/// no usable sound. Windows delivers pure silence, without an error, when
+/// microphone privacy settings block desktop apps, and a muted or wrong
+/// default device looks the same.
+pub const SILENT_PEAK: f32 = 0.0005;
+
+/// Whether a recording's peak level means no sound reached the app.
+pub fn is_silent(peak: f32) -> bool {
+    peak < SILENT_PEAK
+}
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum RecordingState {
@@ -83,6 +93,10 @@ struct RecordingStartedPayload {
 #[derive(Serialize, Clone)]
 struct RecordingStoppedPayload {
     path: String,
+    /// Loudest absolute sample over the whole recording (0.0–1.0).
+    peak: f32,
+    /// Name of the input device actually used.
+    device: String,
 }
 
 #[derive(Serialize, Clone)]
@@ -94,6 +108,16 @@ struct AudioLevelPayload {
 struct CaptureReady {
     channels: u16,
     sample_rate: u32,
+    device: String,
+}
+
+/// Result of a short microphone test capture.
+#[derive(Serialize, Clone, Debug)]
+pub struct InputLevel {
+    pub device: String,
+    pub peak: f32,
+    pub rms: f32,
+    pub silent: bool,
 }
 
 /// Owns the state machine and threads for a single in-progress recording.
@@ -105,6 +129,7 @@ pub struct AudioRecorder {
     capture_thread: Option<JoinHandle<()>>,
     worker_thread: Option<JoinHandle<()>>,
     recordings_dir: PathBuf,
+    input_device: Option<String>,
 }
 
 impl AudioRecorder {
@@ -115,7 +140,13 @@ impl AudioRecorder {
             capture_thread: None,
             worker_thread: None,
             recordings_dir,
+            input_device: None,
         }
+    }
+
+    /// Chooses the microphone for future recordings (`None` = Windows default).
+    pub fn set_input_device(&mut self, device: Option<String>) {
+        self.input_device = device;
     }
 
     pub fn state(&self) -> RecordingState {
@@ -148,7 +179,8 @@ impl AudioRecorder {
         let (stop_tx, stop_rx) = std::sync::mpsc::channel::<()>();
         let (ready_tx, ready_rx) = std::sync::mpsc::channel::<Result<CaptureReady, String>>();
 
-        let capture_thread = spawn_capture_thread(raw_tx, stop_rx, ready_tx);
+        let capture_thread =
+            spawn_capture_thread(self.input_device.clone(), raw_tx, stop_rx, ready_tx);
 
         let ready = match ready_rx.recv_timeout(DEVICE_READY_TIMEOUT) {
             Ok(Ok(ready)) => ready,
@@ -169,11 +201,18 @@ impl AudioRecorder {
             let state_for_worker = Arc::clone(&self.state);
             let app_for_worker = app.clone();
             let output_path_for_worker = output_path.clone();
+            log::info!(
+                "recording from '{}' ({} ch, {} Hz)",
+                ready.device,
+                ready.channels,
+                ready.sample_rate
+            );
             thread::spawn(move || {
                 run_worker(
                     raw_rx,
                     ready.channels,
                     ready.sample_rate,
+                    ready.device,
                     output_path_for_worker,
                     app_for_worker,
                     state_for_worker,
@@ -229,17 +268,38 @@ impl AudioRecorder {
 
 pub type AudioRecorderHandle = Arc<Mutex<AudioRecorder>>;
 
+/// Opens the named input device, falling back to the system default when no
+/// name is given or the named device is not connected any more.
+fn open_input_device(host: &cpal::Host, name: Option<&str>) -> Result<(cpal::Device, String), String> {
+    if let Some(wanted) = name {
+        let found = host
+            .input_devices()
+            .ok()
+            .and_then(|mut devices| devices.find(|d| d.name().ok().as_deref() == Some(wanted)));
+        match found {
+            Some(device) => return Ok((device, wanted.to_string())),
+            None => log::warn!("selected microphone '{wanted}' not found; using the default input device"),
+        }
+    }
+    let device = host
+        .default_input_device()
+        .ok_or_else(|| "no input device available".to_string())?;
+    let name = device.name().unwrap_or_else(|_| "default input device".into());
+    Ok((device, name))
+}
+
 fn spawn_capture_thread(
+    device_name: Option<String>,
     raw_tx: CbSender<Vec<f32>>,
     stop_rx: StdReceiver<()>,
     ready_tx: StdSender<Result<CaptureReady, String>>,
 ) -> JoinHandle<()> {
     thread::spawn(move || {
         let host = cpal::default_host();
-        let device = match host.default_input_device() {
-            Some(device) => device,
-            None => {
-                let _ = ready_tx.send(Err("no input device available".into()));
+        let (device, device_name) = match open_input_device(&host, device_name.as_deref()) {
+            Ok(found) => found,
+            Err(reason) => {
+                let _ = ready_tx.send(Err(reason));
                 return;
             }
         };
@@ -290,6 +350,7 @@ fn spawn_capture_thread(
         let _ = ready_tx.send(Ok(CaptureReady {
             channels,
             sample_rate,
+            device: device_name,
         }));
 
         // Block until told to stop; the stream (and its device handle) is then
@@ -365,6 +426,7 @@ fn run_worker(
     raw_rx: CbReceiver<Vec<f32>>,
     channels: u16,
     input_sample_rate: u32,
+    device: String,
     output_path: PathBuf,
     app: AppHandle,
     state: Arc<Mutex<RecordingState>>,
@@ -392,6 +454,7 @@ fn run_worker(
     let mut level_peak: f32 = 0.0;
     let mut level_count: usize = 0;
     let mut last_emit = Instant::now();
+    let mut recording_peak: f32 = 0.0;
 
     while let Ok(chunk) = raw_rx.recv() {
         let mono = downmix_to_mono(&chunk, channels);
@@ -400,6 +463,7 @@ fn run_worker(
             level_sum_sq += (sample as f64) * (sample as f64);
             level_peak = level_peak.max(sample.abs());
         }
+        recording_peak = recording_peak.max(level_peak);
         level_count += mono.len();
 
         if last_emit.elapsed() >= LEVEL_EMIT_INTERVAL && level_count > 0 {
@@ -452,13 +516,75 @@ fn run_worker(
         log::error!("failed to finalize WAV file {output_path:?}: {e}");
     }
 
+    if is_silent(recording_peak) {
+        log::warn!("recording from '{device}' was silent (peak {recording_peak:.6})");
+    }
     *state.lock().unwrap() = RecordingState::Idle;
     let _ = app.emit(
         "recording-stopped",
         RecordingStoppedPayload {
             path: output_path.display().to_string(),
+            peak: recording_peak,
+            device,
         },
     );
+}
+
+/// Records from the given (or default) microphone for `duration` without
+/// saving anything, and reports how loud it was. Used by the setup screen's
+/// microphone test. Must not run while a recording is in progress.
+pub fn measure_input_level(device: Option<String>, duration: Duration) -> Result<InputLevel, AudioError> {
+    let (raw_tx, raw_rx) = crossbeam_channel::bounded::<Vec<f32>>(CAPTURE_CHANNEL_CAPACITY);
+    let (stop_tx, stop_rx) = std::sync::mpsc::channel::<()>();
+    let (ready_tx, ready_rx) = std::sync::mpsc::channel::<Result<CaptureReady, String>>();
+    let capture_thread = spawn_capture_thread(device, raw_tx, stop_rx, ready_tx);
+
+    let ready = match ready_rx.recv_timeout(DEVICE_READY_TIMEOUT) {
+        Ok(Ok(ready)) => ready,
+        Ok(Err(reason)) => {
+            let _ = capture_thread.join();
+            return Err(AudioError::Device(reason));
+        }
+        Err(_) => {
+            let _ = stop_tx.send(());
+            return Err(AudioError::Device(
+                "timed out waiting for audio device to initialize".into(),
+            ));
+        }
+    };
+
+    let deadline = Instant::now() + duration;
+    let (mut peak, mut sum_sq, mut count) = (0.0f32, 0.0f64, 0usize);
+    while let Some(remaining) = deadline.checked_duration_since(Instant::now()) {
+        match raw_rx.recv_timeout(remaining) {
+            Ok(chunk) => {
+                for sample in downmix_to_mono(&chunk, ready.channels) {
+                    peak = peak.max(sample.abs());
+                    sum_sq += (sample as f64) * (sample as f64);
+                    count += 1;
+                }
+            }
+            Err(_) => break,
+        }
+    }
+    let _ = stop_tx.send(());
+    let _ = capture_thread.join();
+
+    let rms = if count > 0 { (sum_sq / count as f64).sqrt() as f32 } else { 0.0 };
+    log::info!("microphone test on '{}': peak {peak:.4}, rms {rms:.4}", ready.device);
+    Ok(InputLevel {
+        device: ready.device,
+        peak,
+        rms,
+        silent: is_silent(peak),
+    })
+}
+
+/// Name of the Windows default input device, if any.
+pub fn default_input_device_name() -> Option<String> {
+    cpal::default_host()
+        .default_input_device()
+        .and_then(|device| device.name().ok())
 }
 
 pub fn list_input_devices() -> Vec<String> {
@@ -512,4 +638,22 @@ pub fn list_recordings(recordings_dir: &Path) -> Vec<RecordingInfo> {
 
     recordings.sort_by(|a, b| b.created_at.cmp(&a.created_at));
     recordings
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn digital_silence_is_detected() {
+        assert!(is_silent(0.0));
+        assert!(is_silent(0.0001));
+        assert!(!is_silent(0.01));
+    }
+
+    #[test]
+    fn downmix_averages_channels() {
+        assert_eq!(downmix_to_mono(&[0.5, -0.5, 1.0, 0.0], 2), vec![0.0, 0.5]);
+        assert_eq!(downmix_to_mono(&[0.25, 0.5], 1), vec![0.25, 0.5]);
+    }
 }

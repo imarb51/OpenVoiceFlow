@@ -94,23 +94,50 @@ pub(crate) fn process_path(pid: u32) -> String {
     }
 }
 
+/// Installed applications plus the user's registered executables. Runs the
+/// (slow) PowerShell inventory; the engine uses `catalog::AppCatalog`, which
+/// caches this, instead of calling it per task.
 pub fn discover(custom: &[Application]) -> Vec<Application> {
+    let installed = discover_installed().unwrap_or_else(|e| {
+        log::error!("application discovery failed: {e}");
+        Vec::new()
+    });
+    merge_custom(installed, custom)
+}
+
+/// Scans Start Menu shortcuts, App Paths registrations and packaged apps.
+pub fn discover_installed() -> Result<Vec<Application>, String> {
     use std::os::windows::process::CommandExt;
     // Fixed inventory script only. Model arguments never become shell code.
     let script = r#"[Console]::OutputEncoding=[Text.UTF8Encoding]::new($false); $ErrorActionPreference='SilentlyContinue'; $shell=New-Object -ComObject WScript.Shell; $items=@(); foreach($root in @([Environment]::GetFolderPath('StartMenu'),[Environment]::GetFolderPath('CommonStartMenu'))) { Get-ChildItem -LiteralPath $root -Filter *.lnk -Recurse | ForEach-Object { $l=$shell.CreateShortcut($_.FullName); if($l.TargetPath -like '*.exe' -and -not $l.Arguments) { $items+=@{id=$_.FullName;name=$_.BaseName;executable=$l.TargetPath;arguments=@()} } } }; foreach($root in @('HKCU:\Software\Microsoft\Windows\CurrentVersion\App Paths','HKLM:\Software\Microsoft\Windows\CurrentVersion\App Paths')) { Get-ChildItem $root | ForEach-Object { $p=$_.GetValue(''); if($p) {$items+=@{id=$_.Name;name=$_.PSChildName;executable=$p.Trim('"');arguments=@()}} } }; Get-StartApps | ForEach-Object {if($_.AppID -match '!') {$items+=@{id=$_.AppID;name=$_.Name;executable='explorer.exe';arguments=@(('shell:AppsFolder\'+$_.AppID))}}}; ConvertTo-Json -InputObject @($items) -Compress"#;
     let output = std::process::Command::new("powershell.exe")
         .args(["-NoProfile", "-NonInteractive", "-Command", script])
         .creation_flags(0x08000000)
-        .output();
-    let mut apps: Vec<Application> = output
-        .ok()
-        .and_then(|o| serde_json::from_slice(&o.stdout).ok())
-        .unwrap_or_default();
+        .output()
+        .map_err(|e| format!("could not start PowerShell: {e}"))?;
+    if !output.status.success() {
+        return Err(format!(
+            "PowerShell exited with {}: {}",
+            output.status,
+            String::from_utf8_lossy(&output.stderr).chars().take(300).collect::<String>()
+        ));
+    }
+    let mut apps: Vec<Application> = serde_json::from_slice(&output.stdout).map_err(|e| {
+        format!(
+            "unexpected application inventory output ({e}): {}",
+            String::from_utf8_lossy(&output.stderr).chars().take(300).collect::<String>()
+        )
+    })?;
     let mut seen = std::collections::HashSet::new();
     apps.retain(|a| seen.insert((a.executable.to_lowercase(), a.arguments.clone())));
     for (i, a) in apps.iter_mut().enumerate() {
         a.id = format!("installed-{i}");
     }
+    Ok(apps)
+}
+
+/// Adds user-registered executables to an installed-application list.
+pub fn merge_custom(mut apps: Vec<Application>, custom: &[Application]) -> Vec<Application> {
     apps.extend_from_slice(custom);
     apps.sort_by(|a, b| a.name.cmp(&b.name));
     apps.dedup_by(|a, b| a.id == b.id);

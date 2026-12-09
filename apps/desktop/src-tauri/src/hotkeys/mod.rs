@@ -85,12 +85,11 @@ pub fn set_shortcut(
     manager.lock().unwrap().shortcut = new_shortcut.to_string();
 
     let app_data_dir = app.path().app_data_dir().map_err(|e| e.to_string())?;
-    let _ = crate::config::save(
-        &app_data_dir,
-        &crate::config::AppConfig {
-            hotkey: new_shortcut.to_string(),
-        },
-    );
+    if let Err(e) = crate::config::update(&app_data_dir, |config| {
+        config.hotkey = new_shortcut.to_string();
+    }) {
+        log::error!("failed to save push-to-talk shortcut: {e}");
+    }
 
     Ok(())
 }

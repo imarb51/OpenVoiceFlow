@@ -4,10 +4,13 @@ import { listen } from "@tauri-apps/api/event";
 import { currentMonitor, getCurrentWindow, LogicalPosition, LogicalSize } from "@tauri-apps/api/window";
 import "./App.css";
 import type { EngineTask } from "./EnginePanel";
+import { SETUP_UPDATED_EVENT } from "./types";
 import type {
   AudioLevelPayload,
+  HealthCheck,
   ModelStatus,
   RecordingErrorPayload,
+  RecordingSilentPayload,
   RecordingStartedPayload,
   RecordingStoppedPayload,
   TranscriptionCompletedPayload,
@@ -79,6 +82,7 @@ function App() {
   const [phase, setPhase] = useState<Phase>("idle");
   const [level, setLevel] = useState(0);
   const [modelMissing, setModelMissing] = useState(false);
+  const [setupNeeded, setSetupNeeded] = useState(false);
   const [errorMessage, setErrorMessage] = useState<string | null>(null);
   const [resultText, setResultText] = useState<string | null>(null);
   const [resultKind, setResultKind] = useState<"transcript" | "notice" | "status">("transcript");
@@ -166,6 +170,14 @@ function App() {
     invoke<ModelStatus>("get_model_status")
       .then((status) => setModelMissing(!status.available))
       .catch(() => {});
+    const applyChecks = (checks: HealthCheck[]) => setSetupNeeded(checks.some(check => check.status === "error"));
+    invoke<HealthCheck[]>("run_health_check").then(applyChecks).catch(() => {});
+    // The Settings window broadcasts fresh results whenever it re-checks.
+    const subscription = listen<HealthCheck[]>(SETUP_UPDATED_EVENT, ({ payload }) => {
+      applyChecks(payload);
+      setModelMissing(payload.some(check => check.id === "speech_model" && check.status === "error"));
+    });
+    return () => { void subscription.then(unlisten => unlisten()); };
   }, []);
 
   useEffect(() => {
@@ -189,7 +201,17 @@ function App() {
     const unlistenTranscriptionCompleted = listen<TranscriptionCompletedPayload>("transcription-completed", ({ payload }) => {
       if (activeRecordingPathRef.current !== null) return;
       setPhase("idle");
-      showResult(payload.transcript.trim() || "No speech recognized", payload.transcript.trim() ? "transcript" : "notice");
+      showResult(
+        payload.transcript.trim() || "No speech recognized. If you spoke, test your microphone in Settings › Setup.",
+        payload.transcript.trim() ? "transcript" : "notice",
+      );
+    });
+    // The recording had no sound at all (muted, wrong device, or Windows
+    // privacy settings), so it was not transcribed.
+    const unlistenSilent = listen<RecordingSilentPayload>("recording-silent", ({ payload }) => {
+      if (activeRecordingPathRef.current !== null) return;
+      setPhase("idle");
+      showResult(payload.message, "notice");
     });
     const unlistenTranscriptionFailed = listen<TranscriptionFailedPayload>("transcription-failed", ({ payload }) => {
       if (activeRecordingPathRef.current !== null) return;
@@ -210,6 +232,7 @@ function App() {
       unlistenStarted.then(f => f()); unlistenStopped.then(f => f());
       unlistenTranscriptionStarted.then(f => f()); unlistenTranscriptionCompleted.then(f => f());
       unlistenTranscriptionFailed.then(f => f()); unlistenError.then(f => f()); unlistenLevel.then(f => f());
+      unlistenSilent.then(f => f());
     };
   }, [showResult]);
 
@@ -369,7 +392,7 @@ function App() {
           ) : activeTask ? (
             <div className="bar-subtitle">{engineTask.application ? `Working in ${engineTask.application}` : engineTask.status.replace(/_/g, " ")}</div>
           ) : (
-            <div className="bar-subtitle">{modelMissing ? "Speech model missing" : "Hold Ctrl + Space to speak"}</div>
+            <div className="bar-subtitle">{modelMissing ? "Speech model missing" : setupNeeded ? "Setup needed · right-click for Settings" : "Hold Ctrl + Space to speak"}</div>
           )}
         </div>
         {activeTask && engineTask && !attention && <button className="bar-stop" title="Cancel task" aria-label="Cancel task" onClick={() => void runTaskCommand("cancel_engine_task", { taskId: engineTask.id })}>STOP</button>}
