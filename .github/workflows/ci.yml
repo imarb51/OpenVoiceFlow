@@ -1,0 +1,62 @@
+name: CI
+
+# Builds and tests the app on a real Windows machine for every push and pull
+# request. The installer itself is built by release.yml.
+
+on:
+  push:
+  pull_request:
+  workflow_dispatch:
+
+concurrency:
+  group: ci-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  windows:
+    runs-on: windows-latest
+    timeout-minutes: 60
+    env:
+      LIBCLANG_PATH: C:\Program Files\LLVM\bin
+    steps:
+      - name: Check out source
+        uses: actions/checkout@v4
+
+      - name: Install Node.js
+        uses: actions/setup-node@v4
+        with:
+          node-version: 22
+          cache: npm
+
+      - name: Install Rust
+        uses: dtolnay/rust-toolchain@stable
+
+      - name: Cache Rust build
+        uses: Swatinem/rust-cache@v2
+        with:
+          workspaces: apps/desktop/src-tauri
+
+      - name: Install LLVM
+        run: choco install llvm --yes --no-progress
+
+      - name: Install JavaScript dependencies
+        run: npm ci
+
+      # Type-checks the frontend and produces the dist folder that the Rust
+      # build embeds.
+      - name: Type-check and build frontend
+        run: npm run build --workspace=desktop
+
+      # tauri.conf.json bundles the speech model as a resource, and the Rust
+      # build fails if that file is missing, so fetch it (cached between runs).
+      - name: Cache speech model
+        uses: actions/cache@v4
+        with:
+          path: apps/desktop/src-tauri/resources/models
+          key: whisper-model-${{ hashFiles('scripts/fetch-whisper-model.mjs') }}
+
+      - name: Fetch speech model
+        run: npm run prepare:model --workspace=desktop
+
+      - name: Run Rust tests
+        run: cargo test --manifest-path apps/desktop/src-tauri/Cargo.toml
