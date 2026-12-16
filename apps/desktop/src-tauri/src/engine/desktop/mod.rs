@@ -15,6 +15,7 @@ pub use stub::*;
 /// Installed applications plus the user's registered executables. Runs the
 /// (slow) PowerShell inventory; the engine uses `catalog::AppCatalog`, which
 /// caches this, instead of calling it per task.
+#[allow(dead_code)] // used by the opt-in live tests
 pub fn discover(custom: &[Application]) -> Vec<Application> {
     let installed = discover_installed().unwrap_or_else(|e| {
         log::error!("application discovery failed: {e}");
@@ -31,12 +32,14 @@ pub fn merge_custom(mut apps: Vec<Application>, custom: &[Application]) -> Vec<A
     apps
 }
 
+#[cfg_attr(not(windows), allow(dead_code))]
 pub(crate) fn screen_point(bounds: &Bounds, x: i32, y: i32) -> Result<(i32, i32), String> {
     if x < 0 || y < 0 || x >= bounds.width || y >= bounds.height {
         return Err("Coordinates outside observed window".into());
     }
     Ok((bounds.x + x, bounds.y + y))
 }
+#[cfg_attr(not(windows), allow(dead_code))]
 pub(crate) fn application_matches_process(app: &Application, process: &str) -> bool {
     if process.is_empty() {
         return false;

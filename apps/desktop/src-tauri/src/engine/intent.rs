@@ -172,6 +172,11 @@ fn normalized_app_name(text: &str) -> String {
         .to_string()
 }
 
+/// The single best catalog match for a spoken application name.
+pub(crate) fn find_app<'a>(query: &str, apps: &'a [Application]) -> Option<&'a Application> {
+    find_exact_app(query, apps)
+}
+
 fn find_exact_app<'a>(query: &str, apps: &'a [Application]) -> Option<&'a Application> {
     let query = normalized_app_name(query);
     let score = |app: &Application| {

@@ -450,7 +450,22 @@ impl std::fmt::Display for Decision {
 }
 pub fn post(url: &str, key: &str, provider: AiProvider, body: Value) -> Result<Value, String> {
     tauri::async_runtime::block_on(async {
-        let timeout = super::http::timeout(provider);
+        send(url, key, provider, &body, super::http::timeout(provider))
+            .await?
+            .json()
+            .await
+            .map_err(|_| "Provider returned invalid JSON".to_string())
+    })
+}
+/// Sends a provider request on the shared client. HTTP errors become the
+/// engine's error strings (`RATE_LIMIT:<secs>:<detail>` for HTTP 429).
+pub(super) async fn send(
+    url: &str,
+    key: &str,
+    provider: AiProvider,
+    body: &Value,
+    timeout: std::time::Duration,
+) -> Result<reqwest::Response, String> {
         let model = body["model"].as_str().unwrap_or("unknown");
         let started = std::time::Instant::now();
         log::info!(
@@ -460,7 +475,7 @@ pub fn post(url: &str, key: &str, provider: AiProvider, body: Value) -> Result<V
             timeout.as_secs()
         );
         // Shared, pooled client: reuses the connection warmed on hotkey press.
-        let r = super::http::client().post(url).timeout(timeout).json(&body);
+        let r = super::http::client().post(url).timeout(timeout).json(body);
         let r = super::http::authorize(r, provider, key);
         let response = r.send().await.map_err(|e| {
             let elapsed_ms = started.elapsed().as_millis();
@@ -557,11 +572,7 @@ pub fn post(url: &str, key: &str, provider: AiProvider, body: Value) -> Result<V
                 message.chars().take(500).collect::<String>()
             ));
         }
-        response
-            .json()
-            .await
-            .map_err(|_| "Provider returned invalid JSON".to_string())
-    })
+        Ok(response)
 }
 pub fn parse(provider: AiProvider, response: Value) -> Result<Decision, String> {
     parse_response(provider, response, None)

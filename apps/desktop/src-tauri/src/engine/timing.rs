@@ -109,13 +109,6 @@ impl Timing {
         r.elements_read_ms = self.elements_read_ms.load(Ordering::Relaxed);
         r
     }
-    pub fn snapshot(&self) -> TimingRecord {
-        let mut r = self.record.lock().unwrap().clone();
-        r.ai_calls = self.ai_calls.load(Ordering::Relaxed);
-        r.observe_count = self.observe_count.load(Ordering::Relaxed);
-        r.elements_read_ms = self.elements_read_ms.load(Ordering::Relaxed);
-        r
-    }
 }
 
 /// Median stage times over recent requests, per handling path.
@@ -200,10 +193,10 @@ mod tests {
         t.mark(Stage::Transcript);
         std::thread::sleep(Duration::from_millis(5));
         t.mark(Stage::FirstAction);
-        let first = t.snapshot().first_action_ms;
+        let first = t.record.lock().unwrap().first_action_ms;
         std::thread::sleep(Duration::from_millis(5));
         t.mark(Stage::FirstAction);
-        assert_eq!(t.snapshot().first_action_ms, first);
+        assert_eq!(t.record.lock().unwrap().first_action_ms, first);
         t.ai_call();
         t.ai_call();
         t.observed(12);

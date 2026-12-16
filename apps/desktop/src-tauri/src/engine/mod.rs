@@ -1,10 +1,12 @@
 pub mod catalog;
 pub mod config;
+pub mod decider;
 pub mod desktop;
 pub mod http;
 pub mod instant;
 pub mod intent;
 pub mod model;
+pub mod planner;
 #[cfg(test)]
 mod tests;
 pub mod timing;
@@ -27,6 +29,8 @@ pub trait TaskControl {
     fn cancelled(&self) -> bool;
     fn update(&self, status: &str, message: &str, observation: Option<&Observation>, steps: usize);
     fn pause(&self, message: &str, confirmation: bool) -> Result<String, String>;
+    /// A short reply for the user (overlay, and spoken when enabled).
+    fn say(&self, _text: &str) {}
     /// Stage clocks for this request, when measured.
     fn timing(&self) -> Option<&timing::Timing> {
         None
@@ -750,12 +754,27 @@ impl Worker {
                     }))
                 }
                 intent::Route::Reasoning => {
-                    job.timing.set_path("classic");
                     let ai = crate::ai_config::load(&app)?;
                     if ai.provider == crate::ai_config::AiProvider::Jev {
-                        return Err("Jev supports classification only. Select a tool-capable provider in AI Provider settings".into());
+                        return Err("Jev answers yes/no decisions only. Choose a planner model in AI Provider settings (Jev can be the decision model in Engine settings)".into());
                     }
                     crate::ai_config::api_key(ai.provider)?;
+                    if config.planner == config::PlannerMode::Streaming {
+                        job.timing.set_path("planner");
+                        let mut planner = planner::ProviderPlanner { app: app.clone() };
+                        let mut decider = decider::from_selection(config.decision.as_ref());
+                        log::info!("planning with decider {}", decider.name());
+                        return planner::run_plan(
+                            &mut planner,
+                            decider.as_mut(),
+                            desktop,
+                            &control,
+                            &job.transcript,
+                            job.target,
+                            Limits::default(),
+                        );
+                    }
+                    job.timing.set_path("classic");
                     Box::new(model::ProviderBrain { app: app.clone() })
                 }
             };
@@ -863,6 +882,9 @@ impl Engine {
         }
         if let Ok(ai) = crate::ai_config::load(&self.app) {
             http::preconnect(ai.provider);
+        }
+        if let Ok(Some(decision)) = config::load(&self.app).map(|c| c.decision) {
+            http::preconnect(decision.provider);
         }
     }
     pub fn associate_recording(&self, path: String) {

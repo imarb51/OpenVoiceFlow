@@ -1,3 +1,5 @@
+// Used by the Windows desktop executor only.
+#![cfg_attr(not(windows), allow(dead_code))]
 //! System-wide text delivery: after a transcription completes, put the text
 //! wherever OS input focus currently is, via clipboard-write + simulated
 //! paste. No detection of whether a real text field is focused — if the

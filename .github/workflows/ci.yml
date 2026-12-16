@@ -60,3 +60,13 @@ jobs:
 
       - name: Run Rust tests
         run: cargo test --manifest-path apps/desktop/src-tauri/Cargo.toml
+
+      # The speed benchmark also runs above as part of the suite (and fails it
+      # when the fast paths get slower); this step shows its numbers on the run.
+      - name: Speed benchmark report
+        shell: bash
+        env:
+          OVF_BENCH_OUT: ${{ runner.temp }}/speed.txt
+        run: |
+          cargo test --manifest-path apps/desktop/src-tauri/Cargo.toml speed_benchmark -- --nocapture
+          { echo '```'; cat "$OVF_BENCH_OUT"; echo '```'; } >> "$GITHUB_STEP_SUMMARY"

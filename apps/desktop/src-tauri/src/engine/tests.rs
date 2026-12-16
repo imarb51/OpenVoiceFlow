@@ -814,3 +814,484 @@ fn instant_switch_requires_a_resolved_window_and_cancel_stops_it() {
     assert!(run_instant(&mut d, &c, &C::Scroll { dx: 0, dy: 1 }, target(), None).is_err());
     assert!(d.actions.is_empty());
 }
+
+// ───────────── streaming planner (S3) and decider (S4) ─────────────
+
+use planner::{PlanEvent, PlanRequest, PlanStream, Planner};
+
+/// Fake streaming planner: each turn replies with scripted text, delivered in
+/// small fragments with an optional delay, like a real token stream.
+struct StreamScript {
+    turns: VecDeque<Vec<&'static str>>,
+    requests: Vec<PlanRequest>,
+    delay: Duration,
+    fragment: usize,
+    /// Model latency before the first token of each turn.
+    first_delay: Duration,
+}
+impl StreamScript {
+    fn new(turns: Vec<Vec<&'static str>>) -> Self {
+        Self { turns: turns.into(), requests: vec![], delay: Duration::ZERO, fragment: 5, first_delay: Duration::ZERO }
+    }
+}
+impl Planner for StreamScript {
+    fn start(&mut self, request: &PlanRequest) -> Result<PlanStream, String> {
+        self.requests.push(request.clone());
+        let lines = self.turns.pop_front().ok_or("Planner script exhausted")?;
+        let (tx, rx) = mpsc::channel();
+        let abort = Arc::new(AtomicBool::new(false));
+        let stop = abort.clone();
+        let (delay, fragment, first_delay) = (self.delay, self.fragment, self.first_delay);
+        std::thread::spawn(move || {
+            std::thread::sleep(first_delay);
+            let text = lines.iter().map(|l| format!("{l}\n")).collect::<String>();
+            let chars: Vec<char> = text.chars().collect();
+            for piece in chars.chunks(fragment) {
+                if stop.load(Ordering::SeqCst) {
+                    return;
+                }
+                std::thread::sleep(delay);
+                if tx.send(PlanEvent::Text(piece.iter().collect())).is_err() {
+                    return;
+                }
+            }
+            let _ = tx.send(PlanEvent::End);
+        });
+        Ok(PlanStream { events: rx, abort })
+    }
+    fn uses_model(&self) -> bool {
+        false
+    }
+}
+
+/// Desktop with a search box, a Send button and a result label.
+struct PlanDesktop {
+    inner: FakeDesktop,
+    changed: bool,
+    send_clicked: bool,
+}
+impl PlanDesktop {
+    fn new() -> Self {
+        Self { inner: FakeDesktop::new(), changed: false, send_clicked: false }
+    }
+}
+impl Desktop for PlanDesktop {
+    fn catalog(&self) -> Vec<Application> {
+        self.inner.catalog()
+    }
+    fn observe(&mut self, w: &WindowTarget, image: bool) -> Result<Observation, String> {
+        let mut o = self.inner.observe(w, image)?;
+        let id = o.id;
+        let bounds = |x| Bounds { x, y: 100, width: 80, height: 30 };
+        o.controls.push(Control { id: format!("{id}:send"), name: "Send".into(), role: "50000".into(), bounds: bounds(0), editable: false, value: None });
+        o.controls.push(Control { id: format!("{id}:next"), name: "Next".into(), role: "50000".into(), bounds: bounds(100), editable: false, value: None });
+        o.controls.push(Control { id: format!("{id}:odd"), name: "Frobnicate".into(), role: "50000".into(), bounds: bounds(200), editable: false, value: None });
+        if self.send_clicked {
+            o.controls.push(Control { id: format!("{id}:status"), name: "Message sent".into(), role: "50020".into(), bounds: bounds(300), editable: false, value: None });
+        }
+        self.changed = false;
+        Ok(o)
+    }
+    fn execute(&mut self, a: &Action, o: &Observation) -> Result<WindowTarget, String> {
+        if let Action::Pointer { control_id: Some(id), observation_id, .. } = a {
+            if *observation_id != o.id || !o.controls.iter().any(|c| &c.id == id) {
+                return Err("Stale observation".into());
+            }
+            if id.ends_with(":send") {
+                self.send_clicked = true;
+            }
+        }
+        self.changed = true;
+        self.inner.execute(a, o)
+    }
+    fn release_keys(&mut self) {
+        self.inner.release_keys()
+    }
+    fn ui_changed_since(&self, o: &Observation) -> bool {
+        self.changed || o.id != self.inner.sequence
+    }
+}
+
+/// Decider that records questions and answers from a script.
+struct ScriptDecider {
+    risky_answers: VecDeque<bool>,
+    done_answers: VecDeque<bool>,
+    risky_asked: Vec<String>,
+    done_asked: usize,
+}
+impl ScriptDecider {
+    fn new(risky: Vec<bool>, done: Vec<bool>) -> Self {
+        Self { risky_answers: risky.into(), done_answers: done.into(), risky_asked: vec![], done_asked: 0 }
+    }
+}
+impl decider::Decider for ScriptDecider {
+    fn name(&self) -> String {
+        "script".into()
+    }
+    fn uses_model(&self) -> bool {
+        true
+    }
+    fn risky(&mut self, _: &str, step: &str, _: &str) -> Result<bool, String> {
+        self.risky_asked.push(step.to_string());
+        Ok(self.risky_answers.pop_front().unwrap_or(false))
+    }
+    fn done(&mut self, _: &decider::DoneEvidence) -> Result<decider::Verdict, String> {
+        self.done_asked += 1;
+        let done = self.done_answers.pop_front().unwrap_or(true);
+        Ok(decider::Verdict { done, reason: if done { "ok".into() } else { "result not visible".into() } })
+    }
+}
+
+fn plan(planner: &mut StreamScript, d: &mut PlanDesktop, c: &ControlStub, task: &str) -> Result<String, String> {
+    planner::run_plan(planner, &mut decider::LocalDecider, d, c, task, target(), Limits::default())
+}
+
+#[test]
+fn one_planner_call_runs_several_streamed_steps() {
+    let mut p = StreamScript::new(vec![vec![
+        "type #1 \"weather in Delhi\"",
+        "press enter",
+        "click #3",
+        "done \"Searched for the weather\"",
+    ]]);
+    let mut d = PlanDesktop::new();
+    let c = ControlStub::new();
+    let summary = plan(&mut p, &mut d, &c, "search the weather in Delhi").unwrap();
+    assert_eq!(summary, "Searched for the weather");
+    assert_eq!(p.requests.len(), 1, "one model call for the whole task");
+    assert_eq!(d.inner.actions.len(), 3);
+    assert!(matches!(&d.inner.actions[0], Action::TypeText { control_id: Some(id), text, .. } if id.ends_with(":edit") && text == "weather in Delhi"));
+    assert!(matches!(&d.inner.actions[1], Action::Key { keys, .. } if keys == &["enter"]));
+    assert!(matches!(&d.inner.actions[2], Action::Pointer { control_id: Some(id), .. } if id.ends_with(":next")));
+    assert_eq!(c.pauses.get(), 0);
+    assert!(d.inner.released);
+    let request = &p.requests[0];
+    assert!(request.elements.contains("#1 edit \"Document\""), "{}", request.elements);
+    assert!(request.elements.contains("#2 button \"Send\""));
+}
+
+#[test]
+fn risky_steps_wait_for_approval_and_are_rebound() {
+    // "Send" is risky by local rules; approval re-reads the window first.
+    let mut p = StreamScript::new(vec![vec!["click #2", "done \"Sent\""]]);
+    let mut d = PlanDesktop::new();
+    let c = ControlStub::new();
+    plan(&mut p, &mut d, &c, "send it").unwrap();
+    assert_eq!(c.pauses.get(), 1);
+    assert!(c.statuses.borrow().iter().any(|s| s == "executing"));
+    match &d.inner.actions[0] {
+        Action::Pointer { observation_id, control_id: Some(id), .. } => {
+            assert!(id.ends_with(":send"));
+            assert!(id.starts_with(&format!("{observation_id}:")), "rebound to the fresh read");
+        }
+        other => panic!("unexpected {other:?}"),
+    }
+    // The planner's own ! mark asks too, even for a harmless-looking button.
+    let mut p = StreamScript::new(vec![vec!["click! #3", "done"]]);
+    let c = ControlStub::new();
+    plan(&mut p, &mut PlanDesktop::new(), &c, "next").unwrap();
+    assert_eq!(c.pauses.get(), 1);
+}
+
+#[test]
+fn unclear_steps_go_to_the_decider_only_when_one_is_configured() {
+    let mut p = StreamScript::new(vec![vec!["click #4", "done"]]);
+    let mut d = PlanDesktop::new();
+    let c = ControlStub::new();
+    let mut decider = ScriptDecider::new(vec![true], vec![true]);
+    planner::run_plan(&mut p, &mut decider, &mut d, &c, "frobnicate", target(), Limits::default()).unwrap();
+    assert_eq!(decider.risky_asked, vec!["click #4"]);
+    assert_eq!(c.pauses.get(), 1, "decider said risky → user asked");
+    // Clear cases never reach the decider.
+    let mut p = StreamScript::new(vec![vec!["click #3", "press tab", "done"]]);
+    let mut decider = ScriptDecider::new(vec![], vec![true]);
+    planner::run_plan(&mut p, &mut decider, &mut PlanDesktop::new(), &ControlStub::new(), "next", target(), Limits::default()).unwrap();
+    assert!(decider.risky_asked.is_empty());
+    // Offline: unclear steps run without asking (the planner's ! is trusted).
+    let mut p = StreamScript::new(vec![vec!["click #4", "done"]]);
+    let c = ControlStub::new();
+    plan(&mut p, &mut PlanDesktop::new(), &c, "frobnicate").unwrap();
+    assert_eq!(c.pauses.get(), 0);
+}
+
+#[test]
+fn done_is_checked_by_the_decider_and_rejection_replans() {
+    let mut p = StreamScript::new(vec![
+        vec!["press tab", "done \"Finished\""],
+        vec!["click #3", "done \"Finished now\""],
+    ]);
+    let mut d = PlanDesktop::new();
+    let mut decider = ScriptDecider::new(vec![], vec![false, true]);
+    let summary = planner::run_plan(&mut p, &mut decider, &mut d, &ControlStub::new(), "task", target(), Limits::default()).unwrap();
+    assert_eq!(summary, "Finished now");
+    assert_eq!(decider.done_asked, 2);
+    assert_eq!(p.requests.len(), 2);
+    assert!(p.requests[1].log.iter().any(|l| l.contains("not accepted: result not visible")), "{:?}", p.requests[1].log);
+    // Offline: a done with nothing run is rejected once, then accepted.
+    let mut p = StreamScript::new(vec![vec!["done"], vec!["done \"Nothing to do\""]]);
+    assert_eq!(plan(&mut p, &mut PlanDesktop::new(), &ControlStub::new(), "t").unwrap(), "Nothing to do");
+}
+
+#[test]
+fn failures_replan_with_the_error_and_stop_at_the_limit() {
+    // #9 does not exist: the turn ends and the error goes back to the planner.
+    let mut p = StreamScript::new(vec![
+        vec!["click #9", "press enter"],
+        vec!["click #3", "done"],
+    ]);
+    let mut d = PlanDesktop::new();
+    plan(&mut p, &mut d, &ControlStub::new(), "t").unwrap();
+    assert_eq!(p.requests.len(), 2);
+    assert!(p.requests[1].log[0].contains("click #9 → failed"), "{:?}", p.requests[1].log);
+    assert_eq!(d.inner.actions.len(), 1, "press enter after the failure never ran");
+    // Repeated failures stop the task.
+    let mut p = StreamScript::new(vec![vec!["click #9"], vec!["click #9"], vec!["click #9"], vec!["click #9"]]);
+    let err = plan(&mut p, &mut PlanDesktop::new(), &ControlStub::new(), "t").unwrap_err();
+    assert!(err.contains("recovery limit"), "{err}");
+    // Invalid lines are rejected, not executed.
+    let mut p = StreamScript::new(vec![vec!["Sure, here you go:", "rm -rf /"], vec!["press tab", "done"]]);
+    let mut d = PlanDesktop::new();
+    plan(&mut p, &mut d, &ControlStub::new(), "t").unwrap();
+    assert!(p.requests[1].log[0].contains("rejected"));
+    assert_eq!(d.inner.actions.len(), 1);
+}
+
+#[test]
+fn elements_are_refound_after_the_window_changes() {
+    // After `press tab` the fake window reports a change; #3 is re-found in a
+    // new read by identity (new observation id) before clicking.
+    let mut p = StreamScript::new(vec![vec!["press tab", "click #3", "done"]]);
+    let mut d = PlanDesktop::new();
+    plan(&mut p, &mut d, &ControlStub::new(), "t").unwrap();
+    match (&d.inner.actions[0], &d.inner.actions[1]) {
+        (Action::Key { observation_id: first, .. }, Action::Pointer { observation_id: second, control_id: Some(id), .. }) => {
+            assert!(second > first, "re-read before the element step");
+            assert!(id.ends_with(":next"));
+        }
+        other => panic!("unexpected {other:?}"),
+    }
+}
+
+#[test]
+fn ask_say_look_and_find_end_turns_correctly() {
+    let mut p = StreamScript::new(vec![
+        vec!["say \"Looking\"", "find \"Next\""],
+        vec!["ask \"Which one?\""],
+        vec!["look", "click #9"],
+        vec!["click #1", "done"],
+    ]);
+    let mut d = PlanDesktop::new();
+    let c = ControlStub::new();
+    plan(&mut p, &mut d, &c, "t").unwrap();
+    assert_eq!(p.requests.len(), 4);
+    assert!(p.requests[1].elements.contains("only elements matching \"Next\""));
+    assert_eq!(p.requests[1].elements.lines().count(), 2);
+    assert_eq!(p.requests[2].replies, vec!["User resumed".to_string()]);
+    assert_eq!(c.pauses.get(), 1);
+    assert_eq!(d.inner.actions.len(), 1, "click #9 after look never ran");
+}
+
+#[test]
+fn planner_cancel_and_limits() {
+    let mut p = StreamScript::new(vec![vec!["press tab", "press tab", "press tab"]]);
+    p.delay = Duration::from_millis(5);
+    let c = ControlStub::new();
+    c.cancel.store(true, Ordering::SeqCst);
+    let mut d = PlanDesktop::new();
+    assert_eq!(plan(&mut p, &mut d, &c, "t").unwrap_err(), "Cancelled");
+    assert!(d.inner.actions.is_empty());
+    let mut p = StreamScript::new(vec![vec!["press tab"; 6]]);
+    let limits = Limits { actions: 2, ..Limits::default() };
+    let err = planner::run_plan(&mut p, &mut decider::LocalDecider, &mut PlanDesktop::new(), &ControlStub::new(), "t", target(), limits).unwrap_err();
+    assert!(err.contains("action limit"));
+    // A planner that keeps returning nothing is stopped.
+    let mut p = StreamScript::new(vec![vec![], vec![]]);
+    assert!(plan(&mut p, &mut PlanDesktop::new(), &ControlStub::new(), "t").unwrap_err().contains("no commands"));
+}
+
+#[test]
+fn streaming_http_roundtrip_with_mock_sse_provider() {
+    use crate::ai_config::AiProvider;
+    use std::io::{Read, Write};
+    use std::net::TcpListener;
+    for provider in [AiProvider::Groq, AiProvider::Anthropic] {
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let address = listener.local_addr().unwrap();
+        let events: Vec<String> = if provider == AiProvider::Anthropic {
+            vec![
+                r#"event: message_start"#.into(),
+                r#"data: {"type":"message_start"}"#.into(),
+                r#"data: {"type":"content_block_delta","delta":{"type":"text_delta","text":"press ta"}}"#.into(),
+                r#"data: {"type":"content_block_delta","delta":{"type":"text_delta","text":"b\ndone \"ok\""}}"#.into(),
+                r#"data: {"type":"message_stop"}"#.into(),
+            ]
+        } else {
+            vec![
+                r#"data: {"choices":[{"delta":{"role":"assistant"}}]}"#.into(),
+                r#"data: {"choices":[{"delta":{"content":"press ta"}}]}"#.into(),
+                r#"data: {"choices":[{"delta":{"content":"b\ndone \"ok\""}}]}"#.into(),
+                "data: [DONE]".into(),
+            ]
+        };
+        let server = std::thread::spawn(move || {
+            let (mut stream, _) = listener.accept().unwrap();
+            let mut buffer = [0u8; 16384];
+            let _ = stream.read(&mut buffer).unwrap();
+            write!(stream, "HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nConnection: close\r\n\r\n").unwrap();
+            for e in events {
+                write!(stream, "{e}\n\n").unwrap();
+                stream.flush().unwrap();
+                std::thread::sleep(Duration::from_millis(5));
+            }
+        });
+        let stream = planner::spawn_stream(format!("http://{address}"), "k".into(), provider, json!({"model":"m"}));
+        let mut text = String::new();
+        loop {
+            match stream.events.recv_timeout(Duration::from_secs(10)).unwrap() {
+                PlanEvent::Text(t) => text.push_str(&t),
+                PlanEvent::End => break,
+                PlanEvent::Error(e) => panic!("{e}"),
+            }
+        }
+        assert_eq!(text, "press tab\ndone \"ok\"", "{provider:?}");
+        server.join().unwrap();
+    }
+}
+
+// ───────────── speed benchmark (S0) ─────────────
+//
+// Fake model and desktop with fixed delays, so the numbers measure the
+// engine's own overhead and how many model calls and window reads each path
+// needs. A change that makes the fast paths slower fails the build.
+
+const MODEL_LATENCY: Duration = Duration::from_millis(150);
+const TOKEN_GAP: Duration = Duration::from_millis(10);
+const OBSERVE_COST: Duration = Duration::from_millis(25);
+
+struct SlowDesktop(PlanDesktop);
+impl Desktop for SlowDesktop {
+    fn catalog(&self) -> Vec<Application> {
+        self.0.catalog()
+    }
+    fn observe(&mut self, w: &WindowTarget, image: bool) -> Result<Observation, String> {
+        std::thread::sleep(OBSERVE_COST);
+        self.0.observe(w, image)
+    }
+    fn observe_window(&mut self, w: &WindowTarget) -> Result<Observation, String> {
+        self.0.observe(w, false) // geometry only: no element read cost
+    }
+    fn execute(&mut self, a: &Action, o: &Observation) -> Result<WindowTarget, String> {
+        std::thread::sleep(Duration::from_millis(3));
+        self.0.execute(a, o)
+    }
+    fn release_keys(&mut self) {
+        self.0.release_keys()
+    }
+    fn ui_changed_since(&self, o: &Observation) -> bool {
+        self.0.ui_changed_since(o)
+    }
+}
+
+/// The classic engine's model: one decision per call, each after MODEL_LATENCY.
+struct SlowBrain {
+    step: usize,
+}
+impl Brain for SlowBrain {
+    fn decide(&mut self, _: &str, _: &WindowTarget, _: &[Application], o: &Observation, _: &[Turn]) -> Result<Decision, String> {
+        std::thread::sleep(MODEL_LATENCY);
+        self.step += 1;
+        Ok(if self.step <= 3 {
+            Decision::Act {
+                summary: "step".into(),
+                consequential: false,
+                action: Action::Pointer {
+                    observation_id: o.id,
+                    control_id: Some(format!("{}:next", o.id)),
+                    x: None,
+                    y: None,
+                    operation: "click".into(),
+                    amount: None,
+                },
+            }
+        } else {
+            Decision::Completed { summary: "done".into(), evidence: format!("{} shows it", o.controls[0].id) }
+        })
+    }
+    fn uses_model(&self) -> bool {
+        true
+    }
+}
+
+struct TimedControl {
+    inner: ControlStub,
+    timing: timing::Timing,
+}
+impl TaskControl for TimedControl {
+    fn cancelled(&self) -> bool {
+        self.inner.cancelled()
+    }
+    fn update(&self, s: &str, m: &str, o: Option<&Observation>, n: usize) {
+        self.inner.update(s, m, o, n)
+    }
+    fn pause(&self, m: &str, c: bool) -> Result<String, String> {
+        self.inner.pause(m, c)
+    }
+    fn timing(&self) -> Option<&timing::Timing> {
+        Some(&self.timing)
+    }
+}
+fn timed() -> TimedControl {
+    TimedControl { inner: ControlStub::new(), timing: timing::Timing::new(1, Instant::now()) }
+}
+
+struct CountingPlanner(StreamScript);
+impl Planner for CountingPlanner {
+    fn start(&mut self, request: &PlanRequest) -> Result<PlanStream, String> {
+        self.0.start(request)
+    }
+}
+
+#[test]
+fn speed_benchmark_planner_beats_classic_and_meets_budgets() {
+    // Classic: three clicks and a grounded completion, one model call each.
+    let c = timed();
+    run_task(&mut SlowBrain { step: 0 }, &mut SlowDesktop(PlanDesktop::new()), &c, "three steps", target(), Limits::default()).unwrap();
+    let classic = c.timing.finish("completed");
+
+    // Streaming planner: the same three clicks in one streamed reply.
+    let mut script = StreamScript::new(vec![vec!["click #3", "click #3", "click #3", "done \"ok\""]]);
+    script.first_delay = MODEL_LATENCY;
+    script.delay = TOKEN_GAP;
+    script.fragment = 12;
+    let c = timed();
+    planner::run_plan(&mut CountingPlanner(script), &mut decider::LocalDecider, &mut SlowDesktop(PlanDesktop::new()), &c, "three steps", target(), Limits::default()).unwrap();
+    let streamed = c.timing.finish("completed");
+
+    // Instant command: no model at all.
+    let c = timed();
+    run_instant(&mut SlowDesktop(PlanDesktop::new()), &c, &instant::InstantCommand::Scroll { dx: 0, dy: 5 }, target(), None).unwrap();
+    let instant_run = c.timing.finish("completed");
+
+    let report = format!(
+        "speed benchmark (fake model {} ms, observe {} ms)\n  classic : first action {:?} ms, done {:?} ms, AI calls {}, reads {}\n  planner : first action {:?} ms, done {:?} ms, AI calls {}, reads {}\n  instant : done {:?} ms, AI calls {}",
+        MODEL_LATENCY.as_millis(), OBSERVE_COST.as_millis(),
+        classic.first_action_ms, classic.done_ms, classic.ai_calls, classic.observe_count,
+        streamed.first_action_ms, streamed.done_ms, streamed.ai_calls, streamed.observe_count,
+        instant_run.done_ms, instant_run.ai_calls,
+    );
+    println!("{report}");
+    if let Ok(path) = std::env::var("OVF_BENCH_OUT") {
+        let _ = std::fs::write(path, &report);
+    }
+
+    assert_eq!(classic.ai_calls, 4);
+    assert_eq!(streamed.ai_calls, 1, "one planner call for the whole task");
+    assert_eq!(instant_run.ai_calls, 0);
+    let (c_done, p_done) = (classic.done_ms.unwrap(), streamed.done_ms.unwrap());
+    let p_first = streamed.first_action_ms.unwrap();
+    // Budgets with generous slack for slow CI machines: model latency plus
+    // engine overhead, not multiples of it.
+    assert!(p_first <= MODEL_LATENCY.as_millis() as u64 + 250, "{report}");
+    assert!(p_done * 10 <= c_done * 7, "planner must be at least 30% faster: {report}");
+    assert!(instant_run.done_ms.unwrap() <= 150, "{report}");
+}
