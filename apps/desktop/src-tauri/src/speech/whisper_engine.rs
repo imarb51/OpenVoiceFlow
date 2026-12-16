@@ -70,12 +70,15 @@ impl SpeechEngine for WhisperCppEngine {
     fn transcribe_samples(&mut self, samples: &[f32]) -> Result<String, SpeechError> {
         self.initialize()?;
         let started = std::time::Instant::now();
-        // Less audio is less work: drop silence around the speech.
-        let mut samples = super::vad::trim_for_transcription(samples);
-        let gain = normalize_quiet_audio(&mut samples);
+        // Boost quiet microphones first, so their speech is not mistaken
+        // for silence; then drop the silence around the speech (less audio
+        // is less work).
+        let mut boosted = samples.to_vec();
+        let gain = normalize_quiet_audio(&mut boosted);
         if gain > 1.0 {
             log::info!("boosted quiet recording by {gain:.1}x before transcription");
         }
+        let samples = super::vad::trim_for_transcription(&boosted);
         let threads = self.threads;
         let state = self.state.as_mut().expect("state is Some after initialize()");
 
