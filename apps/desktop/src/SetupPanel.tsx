@@ -17,6 +17,16 @@ const STATUS_STYLE: Record<CheckStatus, { label: string; className: string }> = 
 const QUIET_PEAK = 0.05;
 const MIC_TEST_SECONDS = 2.5;
 
+interface TimingSummary {
+  path: string; requests: number;
+  median_first_action_ms: number | null; median_done_ms: number | null;
+  median_transcript_ms: number | null; median_ai_calls: number | null;
+}
+const PATH_LABEL: Record<string, string> = {
+  instant: "Instant commands", dictation: "Dictation", launch: "App launches", planner: "AI tasks (streaming)", classic: "AI tasks (classic)",
+};
+const ms = (value: number | null) => value === null ? "–" : value < 1000 ? `${value} ms` : `${(value / 1000).toFixed(1)} s`;
+
 const button = "rounded-lg border border-neutral-300 px-3 py-1.5 text-xs font-medium hover:bg-neutral-100 disabled:opacity-50 dark:border-neutral-700 dark:hover:bg-neutral-800";
 const primaryButton = "rounded-lg bg-blue-600 px-3 py-1.5 text-xs font-medium text-white hover:bg-blue-700 disabled:opacity-50";
 
@@ -47,6 +57,7 @@ export default function SetupPanel({ onNavigate }: { onNavigate: (tab: "ai" | "e
   const [message, setMessage] = useState<string | null>(null);
   const [error, setError] = useState<string | null>(null);
   const pollRef = useRef<number | null>(null);
+  const [timings, setTimings] = useState<TimingSummary[]>([]);
 
   const refresh = useCallback(async () => {
     setChecking(true);
@@ -58,6 +69,7 @@ export default function SetupPanel({ onNavigate }: { onNavigate: (tab: "ai" | "e
         invoke<string | null>("get_input_device"),
       ]);
       setChecks(results);
+      invoke<{ summary: TimingSummary[] }>("get_request_timings").then(t => setTimings(t.summary)).catch(() => {});
       setDevices(deviceList);
       setDefaultDevice(defaultName);
       setSelectedDevice(selected ?? "");
@@ -217,6 +229,24 @@ export default function SetupPanel({ onNavigate }: { onNavigate: (tab: "ai" | "e
           </p>
         )}
       </section>
+
+      {timings.length > 0 && (
+        <section className="flex flex-col gap-2 border-t border-neutral-200 pt-4 dark:border-neutral-800" aria-label="Request speed">
+          <h3 className="text-sm font-semibold">Request speed</h3>
+          <p className="text-xs text-neutral-500">Medians of recent voice requests, timed from releasing the key.</p>
+          <table className="text-xs">
+            <thead><tr className="text-left text-neutral-500"><th className="font-medium">Kind</th><th className="font-medium">Requests</th><th className="font-medium">Text ready</th><th className="font-medium">First action</th><th className="font-medium">Done</th><th className="font-medium">AI calls</th></tr></thead>
+            <tbody>
+              {timings.map(t => (
+                <tr key={t.path}>
+                  <td>{PATH_LABEL[t.path] ?? t.path}</td><td>{t.requests}</td><td>{ms(t.median_transcript_ms)}</td>
+                  <td>{ms(t.median_first_action_ms)}</td><td>{ms(t.median_done_ms)}</td><td>{t.median_ai_calls ?? "–"}</td>
+                </tr>
+              ))}
+            </tbody>
+          </table>
+        </section>
+      )}
 
       <section className="flex flex-col gap-3 border-t border-neutral-200 pt-4 dark:border-neutral-800" aria-label="Help">
         <div>
