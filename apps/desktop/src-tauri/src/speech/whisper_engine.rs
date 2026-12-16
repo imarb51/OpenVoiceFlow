@@ -1,6 +1,8 @@
 use std::path::{Path, PathBuf};
 
-use whisper_rs::{FullParams, SamplingStrategy, WhisperContext, WhisperContextParameters};
+use whisper_rs::{
+    FullParams, SamplingStrategy, WhisperContext, WhisperContextParameters, WhisperState,
+};
 
 use super::{SpeechEngine, SpeechError};
 
@@ -12,13 +14,22 @@ use super::{SpeechEngine, SpeechError};
 pub struct WhisperCppEngine {
     model_path: PathBuf,
     context: Option<WhisperContext>,
+    /// Decoder state, reused between requests instead of re-allocated.
+    state: Option<WhisperState>,
+    threads: i32,
 }
 
 impl WhisperCppEngine {
     pub fn new(model_path: PathBuf) -> Self {
+        let threads = std::thread::available_parallelism()
+            .map(|n| n.get())
+            .unwrap_or(4)
+            .clamp(1, 8) as i32;
         Self {
             model_path,
             context: None,
+            state: None,
+            threads,
         }
     }
 }
@@ -42,33 +53,41 @@ impl SpeechEngine for WhisperCppEngine {
             WhisperContext::new_with_params(model_path_str, WhisperContextParameters::default())
                 .map_err(|e| SpeechError::InitFailed(e.to_string()))?;
 
+        let state = context
+            .create_state()
+            .map_err(|e| SpeechError::InitFailed(e.to_string()))?;
         self.context = Some(context);
+        self.state = Some(state);
         Ok(())
     }
 
     fn transcribe(&mut self, wav_path: &Path) -> Result<String, SpeechError> {
-        self.initialize()?;
-        let context = self
-            .context
-            .as_ref()
-            .expect("context is Some after initialize()");
-
-        let mut samples =
+        let samples =
             read_wav_as_f32_mono(wav_path).map_err(|e| SpeechError::TranscribeFailed(e.to_string()))?;
+        self.transcribe_samples(&samples)
+    }
+
+    fn transcribe_samples(&mut self, samples: &[f32]) -> Result<String, SpeechError> {
+        self.initialize()?;
+        let started = std::time::Instant::now();
+        // Less audio is less work: drop silence around the speech.
+        let mut samples = super::vad::trim_for_transcription(samples);
         let gain = normalize_quiet_audio(&mut samples);
         if gain > 1.0 {
             log::info!("boosted quiet recording by {gain:.1}x before transcription");
         }
-
-        let mut state = context
-            .create_state()
-            .map_err(|e| SpeechError::TranscribeFailed(e.to_string()))?;
+        let threads = self.threads;
+        let state = self.state.as_mut().expect("state is Some after initialize()");
 
         let mut params = FullParams::new(SamplingStrategy::Greedy { best_of: 1 });
         params.set_print_progress(false);
         params.set_print_special(false);
         params.set_print_realtime(false);
         params.set_print_timestamps(false);
+        params.set_n_threads(threads);
+        params.set_language(Some("en"));
+        params.set_no_context(true);
+        params.set_no_timestamps(true);
 
         state
             .full(params, &samples)
@@ -100,6 +119,11 @@ impl SpeechEngine for WhisperCppEngine {
             transcript.push_str(text);
         }
 
+        log::info!(
+            "transcribed {:.1} s of audio in {} ms",
+            samples.len() as f32 / 16_000.0,
+            started.elapsed().as_millis()
+        );
         Ok(transcript)
     }
 
@@ -110,6 +134,7 @@ impl SpeechEngine for WhisperCppEngine {
     }
 
     fn unload(&mut self) {
+        self.state = None;
         self.context = None;
     }
 }

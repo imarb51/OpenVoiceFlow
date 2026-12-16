@@ -4,8 +4,10 @@
 
 use std::path::Path;
 
+pub mod cloud;
 mod model_manager;
 mod provider;
+pub mod vad;
 mod whisper_engine;
 mod worker;
 
@@ -32,13 +34,13 @@ pub enum SpeechError {
     NotSupported(String),
 }
 
-/// A local speech-to-text provider. `WhisperCppEngine` is the only Phase 2
-/// implementation; the trait exists so a different local engine could be
-/// swapped in later without touching the worker/queue plumbing. This product
-/// never ships a cloud or LLM-based provider behind this trait.
+/// The local speech-to-text engine (`WhisperCppEngine`). The optional cloud
+/// "fast voice" (`cloud`) is separate, opt-in, and falls back to this engine.
 pub trait SpeechEngine: Send {
     fn initialize(&mut self) -> Result<(), SpeechError>;
     fn transcribe(&mut self, wav_path: &Path) -> Result<String, SpeechError>;
+    /// Transcribes 16 kHz mono samples already in memory.
+    fn transcribe_samples(&mut self, samples: &[f32]) -> Result<String, SpeechError>;
     /// Real-time streaming transcription. Not implemented in Phase 2 (batch-only);
     /// returns `SpeechError::NotSupported` until a later phase taps the same
     /// audio worker-thread output used for the batch pipeline. Unused (and

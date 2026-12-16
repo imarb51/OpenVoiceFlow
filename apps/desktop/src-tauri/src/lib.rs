@@ -59,6 +59,43 @@ fn set_input_device(app: tauri::AppHandle, device: Option<String>) -> Result<(),
     Ok(())
 }
 
+#[tauri::command]
+fn get_voice_settings(app: tauri::AppHandle) -> Result<config::VoiceConfig, String> {
+    let dir = app.path().app_data_dir().map_err(|e| e.to_string())?;
+    Ok(config::load(&dir).voice)
+}
+
+/// Saves speech-to-text options. Fast voice sends audio to the chosen
+/// provider, so it needs that provider's API key saved first.
+#[tauri::command]
+fn save_voice_settings(
+    app: tauri::AppHandle,
+    mut voice: config::VoiceConfig,
+) -> Result<config::VoiceConfig, String> {
+    if let Some(fast) = voice.fast_voice.as_mut() {
+        speech::cloud::endpoint(fast.provider)?;
+        fast.model = fast.model.trim().to_string();
+        if fast.model.is_empty() {
+            fast.model = speech::cloud::default_model(fast.provider).to_string();
+        }
+        if !ai_config::has_api_key(fast.provider)? {
+            return Err(format!(
+                "Save an API key for {} in AI settings before turning on fast voice",
+                fast.provider.id()
+            ));
+        }
+    }
+    let dir = app.path().app_data_dir().map_err(|e| e.to_string())?;
+    let saved = voice.clone();
+    config::update(&dir, |config| config.voice = voice).map_err(|e| e.to_string())?;
+    log::info!(
+        "voice settings saved: early={} fast_voice={:?}",
+        saved.early_transcription,
+        saved.fast_voice.as_ref().map(|f| f.provider.id())
+    );
+    Ok(saved)
+}
+
 /// Listens to a microphone for a moment and reports how loud it was.
 #[tauri::command]
 async fn test_microphone(
@@ -390,6 +427,8 @@ pub fn run() {
             get_engine_config,
             save_engine_config,
             get_request_timings,
+            get_voice_settings,
+            save_voice_settings,
         ])
         .setup(|app| {
             let handle = app.handle().clone();
@@ -445,6 +484,15 @@ pub fn run() {
                 speech::spawn_worker(handle.clone(), whisper_engine);
             app.manage(speech_worker.clone());
             app.manage(ModelDownloadGuard::default());
+            // Transcribe at speech pauses while the key is still held, so a
+            // finished sentence is ready the moment the key is released.
+            let early_worker = speech_worker.clone();
+            app.state::<AudioRecorderHandle>()
+                .lock()
+                .unwrap()
+                .set_early_sink(Some(Arc::new(move |path, samples, _speech_end| {
+                    early_worker.enqueue_early(path, samples);
+                })));
 
             // Decoupled from `audio`: rather than audio/mod.rs knowing about
             // transcription, it just emits `recording-stopped` as it always

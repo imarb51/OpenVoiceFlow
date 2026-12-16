@@ -1,6 +1,6 @@
 //! A tiny persisted settings file (`<app_data_dir>/config.json`) for the
-//! push-to-talk shortcut and the selected microphone. Deliberately minimal —
-//! this is not a general settings store.
+//! push-to-talk shortcut, the selected microphone and voice options.
+//! Deliberately minimal — this is not a general settings store.
 
 use std::path::{Path, PathBuf};
 
@@ -16,6 +16,7 @@ pub struct AppConfig {
     /// microphone. A saved name that is no longer connected also falls back
     /// to the default (see `audio::open_input_device`).
     pub input_device: Option<String>,
+    pub voice: VoiceConfig,
 }
 
 impl Default for AppConfig {
@@ -23,8 +24,36 @@ impl Default for AppConfig {
         Self {
             hotkey: DEFAULT_SHORTCUT.to_string(),
             input_device: None,
+            voice: VoiceConfig::default(),
         }
     }
+}
+
+/// Speech-to-text options.
+#[derive(Serialize, Deserialize, Clone, Debug, PartialEq)]
+#[serde(default)]
+pub struct VoiceConfig {
+    /// Transcribe during pauses while the key is still held.
+    pub early_transcription: bool,
+    /// Opt-in cloud transcription ("fast voice"). `None` keeps all audio on
+    /// this computer (local Whisper).
+    pub fast_voice: Option<FastVoice>,
+}
+
+impl Default for VoiceConfig {
+    fn default() -> Self {
+        Self {
+            early_transcription: true,
+            fast_voice: None,
+        }
+    }
+}
+
+#[derive(Serialize, Deserialize, Clone, Debug, PartialEq)]
+pub struct FastVoice {
+    /// `open_ai` or `groq`; uses the API key saved for that provider.
+    pub provider: crate::ai_config::AiProvider,
+    pub model: String,
 }
 
 fn config_path(app_data_dir: &Path) -> PathBuf {
@@ -65,6 +94,13 @@ mod tests {
     }
 
     #[test]
+    fn voice_defaults_keep_audio_local_with_early_transcription() {
+        let config: AppConfig = serde_json::from_str(r#"{"hotkey":"F8"}"#).unwrap();
+        assert!(config.voice.early_transcription);
+        assert_eq!(config.voice.fast_voice, None);
+    }
+
+    #[test]
     fn update_keeps_other_settings() {
         let dir = std::env::temp_dir().join(format!("ovf-config-test-{}", std::process::id()));
         save(
@@ -72,6 +108,7 @@ mod tests {
             &AppConfig {
                 hotkey: "F8".into(),
                 input_device: Some("USB Mic".into()),
+                voice: VoiceConfig::default(),
             },
         )
         .unwrap();

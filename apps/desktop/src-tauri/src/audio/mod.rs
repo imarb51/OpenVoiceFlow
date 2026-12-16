@@ -24,6 +24,30 @@ const RESAMPLE_CHUNK_SIZE: usize = 1024;
 const LEVEL_EMIT_INTERVAL: Duration = Duration::from_millis(75);
 const CAPTURE_CHANNEL_CAPACITY: usize = 64;
 const DEVICE_READY_TIMEOUT: Duration = Duration::from_secs(5);
+/// Finished recordings kept in memory for the speech worker.
+const RECORDED_KEEP: usize = 4;
+
+/// Called with (recording path, audio so far at 16 kHz, speech end sample)
+/// when the speaker pauses while still recording.
+pub type EarlySink = Arc<dyn Fn(String, Arc<Vec<f32>>, usize) + Send + Sync>;
+
+/// 16 kHz mono samples of recent recordings, by WAV path. The speech worker
+/// takes them from here instead of reading the WAV back from disk.
+static RECORDED: Mutex<Vec<(String, Arc<Vec<f32>>)>> = Mutex::new(Vec::new());
+
+/// Takes the in-memory samples of a finished recording, if still held.
+pub fn take_samples(path: &str) -> Option<Arc<Vec<f32>>> {
+    let mut recorded = RECORDED.lock().unwrap();
+    let index = recorded.iter().position(|(p, _)| p == path)?;
+    Some(recorded.remove(index).1)
+}
+
+fn keep_samples(path: String, samples: Arc<Vec<f32>>) {
+    let mut recorded = RECORDED.lock().unwrap();
+    recorded.push((path, samples));
+    let excess = recorded.len().saturating_sub(RECORDED_KEEP);
+    recorded.drain(..excess);
+}
 /// A recording whose loudest sample stays below this (about -66 dBFS) carried
 /// no usable sound. Windows delivers pure silence, without an error, when
 /// microphone privacy settings block desktop apps, and a muted or wrong
@@ -130,6 +154,7 @@ pub struct AudioRecorder {
     worker_thread: Option<JoinHandle<()>>,
     recordings_dir: PathBuf,
     input_device: Option<String>,
+    early_sink: Option<EarlySink>,
 }
 
 impl AudioRecorder {
@@ -141,7 +166,13 @@ impl AudioRecorder {
             worker_thread: None,
             recordings_dir,
             input_device: None,
+            early_sink: None,
         }
+    }
+
+    /// Receives audio at speech pauses for early transcription.
+    pub fn set_early_sink(&mut self, sink: Option<EarlySink>) {
+        self.early_sink = sink;
     }
 
     /// Chooses the microphone for future recordings (`None` = Windows default).
@@ -201,6 +232,7 @@ impl AudioRecorder {
             let state_for_worker = Arc::clone(&self.state);
             let app_for_worker = app.clone();
             let output_path_for_worker = output_path.clone();
+            let early_sink = self.early_sink.clone();
             log::info!(
                 "recording from '{}' ({} ch, {} Hz)",
                 ready.device,
@@ -216,6 +248,7 @@ impl AudioRecorder {
                     output_path_for_worker,
                     app_for_worker,
                     state_for_worker,
+                    early_sink,
                 );
             })
         };
@@ -430,6 +463,7 @@ fn run_worker(
     output_path: PathBuf,
     app: AppHandle,
     state: Arc<Mutex<RecordingState>>,
+    early_sink: Option<EarlySink>,
 ) {
     let spec = hound::WavSpec {
         channels: 1,
@@ -455,6 +489,20 @@ fn run_worker(
     let mut level_count: usize = 0;
     let mut last_emit = Instant::now();
     let mut recording_peak: f32 = 0.0;
+    // The 16 kHz recording, kept in memory for the speech worker, and the
+    // pause detector that triggers early transcription.
+    let mut recorded: Vec<f32> = Vec::new();
+    let mut pauses = crate::speech::vad::PauseDetector::new();
+    let path_string = output_path.display().to_string();
+    let mut take = |samples: &[f32], writer: &mut hound::WavWriter<std::io::BufWriter<std::fs::File>>| {
+        write_mono_f32_as_i16(writer, samples);
+        recorded.extend_from_slice(samples);
+        if let Some(speech_end) = pauses.push(samples) {
+            if let Some(sink) = &early_sink {
+                sink(path_string.clone(), Arc::new(recorded.clone()), speech_end);
+            }
+        }
+    };
 
     while let Ok(chunk) = raw_rx.recv() {
         let mono = downmix_to_mono(&chunk, channels);
@@ -487,12 +535,12 @@ fn run_worker(
             while pending_mono.len() >= RESAMPLE_CHUNK_SIZE {
                 let in_chunk: Vec<f32> = pending_mono.drain(..RESAMPLE_CHUNK_SIZE).collect();
                 match resampler.process(&[in_chunk], None) {
-                    Ok(out) => write_mono_f32_as_i16(&mut writer, &out[0]),
+                    Ok(out) => take(&out[0], &mut writer),
                     Err(e) => log::error!("resample error: {e}"),
                 }
             }
         } else {
-            write_mono_f32_as_i16(&mut writer, &pending_mono);
+            take(&pending_mono, &mut writer);
             pending_mono.clear();
         }
     }
@@ -500,17 +548,19 @@ fn run_worker(
     if let Some(resampler) = resampler.as_mut() {
         if !pending_mono.is_empty() {
             match resampler.process_partial(Some(&[pending_mono.clone()]), None) {
-                Ok(out) => write_mono_f32_as_i16(&mut writer, &out[0]),
+                Ok(out) => take(&out[0], &mut writer),
                 Err(e) => log::error!("resample flush error: {e}"),
             }
             pending_mono.clear();
         }
         if let Ok(out) = resampler.process_partial::<Vec<f32>>(None, None) {
             if let Some(tail) = out.first() {
-                write_mono_f32_as_i16(&mut writer, tail);
+                take(tail, &mut writer);
             }
         }
     }
+    drop(take);
+    keep_samples(output_path.display().to_string(), Arc::new(recorded));
 
     if let Err(e) = writer.finalize() {
         log::error!("failed to finalize WAV file {output_path:?}: {e}");
