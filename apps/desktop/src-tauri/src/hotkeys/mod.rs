@@ -108,6 +108,8 @@ fn handle_shortcut_event(app: &AppHandle, event: ShortcutEvent) {
             // stopped working. A previous WAV can still be finalizing after
             // the user releases the key.
             overlay::show(app);
+            // The user is talking again: stop any spoken reply.
+            crate::voice_out::stop();
             let mut recorder = recorder.lock().unwrap();
             match recorder.state() {
                 RecordingState::Idle => {

@@ -8,6 +8,7 @@ mod injection;
 mod overlay;
 mod speech;
 mod tray;
+mod voice_out;
 
 use audio::{AudioRecorder, AudioRecorderHandle, RecordingInfo};
 use hotkeys::{HotkeyManager, HotkeyManagerHandle};

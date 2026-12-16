@@ -681,16 +681,22 @@ impl Worker {
             cancel: job.cancel.clone(),
             replies: Mutex::new(job.replies),
             timing: job.timing.clone(),
+            speak: AtomicBool::new(false),
+            spoke: AtomicBool::new(false),
         };
         let app = self.app.clone();
         let catalog = self.catalog.clone();
         let last_instant = self.last_instant.clone();
         let mut new_instant = None;
+        // Only AI-planned requests get a spoken result; dictation, app
+        // launches and instant commands show their effect on screen.
+        let mut reasoning = false;
         let result = (|| {
             if control.cancelled() {
                 return Err("Cancelled".into());
             }
             let config = config::load(&app)?;
+            control.speak.store(config.speak_replies, Ordering::SeqCst);
             control.update("starting", "Preparing", None, 0);
             let apps = catalog.apps(&config.applications);
             let desktop = self.desktop(job.cancel.clone())?;
@@ -759,6 +765,7 @@ impl Worker {
                         return Err("Jev answers yes/no decisions only. Choose a planner model in AI Provider settings (Jev can be the decision model in Engine settings)".into());
                     }
                     crate::ai_config::api_key(ai.provider)?;
+                    reasoning = true;
                     if config.planner == config::PlannerMode::Streaming {
                         job.timing.set_path("planner");
                         let mut planner = planner::ProviderPlanner { app: app.clone() };
@@ -797,6 +804,16 @@ impl Worker {
         };
         if let Err(e) = &result {
             control.update(outcome, e, None, usize::MAX)
+        }
+        if reasoning
+            && control.speak.load(Ordering::SeqCst)
+            && !control.spoke.load(Ordering::SeqCst)
+            && outcome != "cancelled"
+        {
+            match &result {
+                Ok(summary) => crate::voice_out::speak(summary),
+                Err(e) => crate::voice_out::speak(&format!("I couldn't finish. {e}")),
+            }
         }
         engine.record_timing(job.timing.finish(outcome));
     }
@@ -1012,8 +1029,36 @@ struct LiveControl {
     cancel: Arc<AtomicBool>,
     replies: Mutex<mpsc::Receiver<String>>,
     timing: Arc<timing::Timing>,
+    /// Speak replies aloud (Engine settings).
+    speak: AtomicBool,
+    /// A reply was already spoken for this request.
+    spoke: AtomicBool,
 }
+
+#[derive(serde::Serialize, Clone)]
+struct SayPayload<'a> {
+    task_id: u64,
+    text: &'a str,
+}
+
 impl TaskControl for LiveControl {
+    fn say(&self, text: &str) {
+        if self.cancelled() {
+            return;
+        }
+        let _ = self.engine.app.emit(
+            "engine-say",
+            SayPayload {
+                task_id: self.id,
+                text,
+            },
+        );
+        self.update("running", text, None, usize::MAX);
+        if self.speak.load(Ordering::SeqCst) {
+            self.spoke.store(true, Ordering::SeqCst);
+            crate::voice_out::speak(text);
+        }
+    }
     fn timing(&self) -> Option<&timing::Timing> {
         Some(&self.timing)
     }
