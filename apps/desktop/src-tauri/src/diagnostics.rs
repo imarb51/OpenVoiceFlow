@@ -280,6 +280,28 @@ pub fn report(app: &AppHandle) -> String {
         catalog.last_error.map(|e| format!(" · last error: {e}")).unwrap_or_default()
     );
 
+    let _ = writeln!(out, "\n## Request speed (median of recent requests, ms from end of speech)");
+    let (recent, summary) = app.state::<crate::engine::EngineHandle>().timings();
+    if summary.is_empty() {
+        let _ = writeln!(out, "No voice requests yet in this session.");
+    }
+    for s in &summary {
+        let ms = |v: Option<u64>| v.map(|v| v.to_string()).unwrap_or_else(|| "—".into());
+        let _ = writeln!(
+            out,
+            "- {}: {} requests · transcript {} · first action {} · done {} · AI calls {}",
+            s.path,
+            s.requests,
+            ms(s.median_transcript_ms),
+            ms(s.median_first_action_ms),
+            ms(s.median_done_ms),
+            ms(s.median_ai_calls)
+        );
+    }
+    for r in recent.iter().rev().take(5) {
+        let _ = writeln!(out, "  · {}", serde_json::to_string(r).unwrap_or_default());
+    }
+
     let _ = writeln!(out, "\n## Recent log");
     match log_file(app) {
         Some(path) => match std::fs::read_to_string(&path) {

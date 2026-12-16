@@ -303,6 +303,19 @@ fn silent_recording_message(device: Option<&str>) -> String {
     )
 }
 
+#[derive(serde::Serialize)]
+struct RequestTimings {
+    recent: Vec<engine::timing::TimingRecord>,
+    summary: Vec<engine::timing::TimingSummary>,
+}
+
+/// Stage clocks of recent voice requests and their medians per path.
+#[tauri::command]
+fn get_request_timings(engine: tauri::State<'_, engine::EngineHandle>) -> RequestTimings {
+    let (recent, summary) = engine.timings();
+    RequestTimings { recent, summary }
+}
+
 #[cfg_attr(mobile, tauri::mobile_entry_point)]
 pub fn run() {
     // Release builds have no console, so stderr logging alone is invisible on
@@ -376,6 +389,7 @@ pub fn run() {
             submit_engine_task,
             get_engine_config,
             save_engine_config,
+            get_request_timings,
         ])
         .setup(|app| {
             let handle = app.handle().clone();

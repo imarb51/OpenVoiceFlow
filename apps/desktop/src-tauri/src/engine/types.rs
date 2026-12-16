@@ -84,6 +84,25 @@ pub enum Action {
     Observe {
         screenshot: bool,
     },
+    /// Open an http(s) address in the default browser.
+    OpenUrl {
+        url: String,
+    },
+    /// Open a well-known user folder (see `instant::KNOWN_FOLDERS`).
+    OpenFolder {
+        folder: String,
+    },
+    /// Scroll the observed window. Positive `dy` scrolls down, `dx` right.
+    Scroll {
+        observation_id: u64,
+        dx: i32,
+        dy: i32,
+    },
+    /// minimize, maximize or restore the observed window.
+    WindowCommand {
+        observation_id: u64,
+        command: String,
+    },
 }
 #[derive(Clone, Debug, Serialize, Deserialize)]
 #[serde(tag = "kind", rename_all = "snake_case", deny_unknown_fields)]
@@ -136,14 +155,30 @@ pub trait Brain {
         observation: &Observation,
         history: &[Turn],
     ) -> Result<Decision, String>;
+    /// Whether `decide` calls an AI model (counted in the request clocks).
+    fn uses_model(&self) -> bool {
+        false
+    }
 }
 pub trait Desktop {
     fn catalog(&self) -> Vec<Application>;
     fn observe(&mut self, target: &WindowTarget, screenshot: bool) -> Result<Observation, String>;
+    /// Focus and window geometry only, without reading accessibility elements.
+    /// Enough for keys, scrolling and plain typing, which do not target a
+    /// specific element. Implementations may fall back to a full observe.
+    fn observe_window(&mut self, target: &WindowTarget) -> Result<Observation, String> {
+        self.observe(target, false)
+    }
     fn execute(
         &mut self,
         action: &Action,
         observation: &Observation,
     ) -> Result<WindowTarget, String>;
     fn release_keys(&mut self);
+    /// Whether the window may have changed since `observation` (actions run,
+    /// or UI Automation reported a change). Callers re-read before acting on a
+    /// specific element when this is true.
+    fn ui_changed_since(&self, _observation: &Observation) -> bool {
+        true
+    }
 }

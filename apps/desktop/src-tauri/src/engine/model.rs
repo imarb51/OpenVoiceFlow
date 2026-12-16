@@ -30,6 +30,9 @@ impl Brain for ProviderBrain {
             history,
         )
     }
+    fn uses_model(&self) -> bool {
+        true
+    }
 }
 pub fn decide_with_settings(
     primary: config::ModelSelection,
@@ -447,11 +450,7 @@ impl std::fmt::Display for Decision {
 }
 pub fn post(url: &str, key: &str, provider: AiProvider, body: Value) -> Result<Value, String> {
     tauri::async_runtime::block_on(async {
-        let timeout = if provider == AiProvider::Ollama {
-            std::time::Duration::from_secs(120)
-        } else {
-            std::time::Duration::from_secs(30)
-        };
+        let timeout = super::http::timeout(provider);
         let model = body["model"].as_str().unwrap_or("unknown");
         let started = std::time::Instant::now();
         log::info!(
@@ -460,20 +459,9 @@ pub fn post(url: &str, key: &str, provider: AiProvider, body: Value) -> Result<V
             model,
             timeout.as_secs()
         );
-        let client = reqwest::Client::builder()
-            .connect_timeout(std::time::Duration::from_secs(10))
-            .timeout(timeout)
-            .build()
-            .map_err(|e| format!("Could not create provider connection: {e}"))?;
-        let r = client.post(url).json(&body);
-        let r = if provider == AiProvider::Anthropic {
-            r.header("x-api-key", key)
-                .header("anthropic-version", "2023-06-01")
-        } else if provider == AiProvider::Ollama {
-            r
-        } else {
-            r.bearer_auth(key)
-        };
+        // Shared, pooled client: reuses the connection warmed on hotkey press.
+        let r = super::http::client().post(url).timeout(timeout).json(&body);
+        let r = super::http::authorize(r, provider, key);
         let response = r.send().await.map_err(|e| {
             let elapsed_ms = started.elapsed().as_millis();
             if e.is_timeout() {

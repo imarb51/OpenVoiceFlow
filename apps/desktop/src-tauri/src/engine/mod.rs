@@ -1,10 +1,13 @@
 pub mod catalog;
 pub mod config;
 pub mod desktop;
+pub mod http;
+pub mod instant;
 pub mod intent;
 pub mod model;
 #[cfg(test)]
 mod tests;
+pub mod timing;
 pub mod types;
 
 use std::{
@@ -24,6 +27,49 @@ pub trait TaskControl {
     fn cancelled(&self) -> bool;
     fn update(&self, status: &str, message: &str, observation: Option<&Observation>, steps: usize);
     fn pause(&self, message: &str, confirmation: bool) -> Result<String, String>;
+    /// Stage clocks for this request, when measured.
+    fn timing(&self) -> Option<&timing::Timing> {
+        None
+    }
+}
+
+/// Measures every observation for the request's clocks.
+struct TimedDesktop<'a> {
+    inner: &'a mut dyn Desktop,
+    timing: Option<&'a timing::Timing>,
+}
+impl Desktop for TimedDesktop<'_> {
+    fn catalog(&self) -> Vec<Application> {
+        self.inner.catalog()
+    }
+    fn observe(&mut self, target: &WindowTarget, screenshot: bool) -> Result<Observation, String> {
+        let started = Instant::now();
+        let result = self.inner.observe(target, screenshot);
+        if let Some(t) = self.timing {
+            t.observed(started.elapsed().as_millis() as u64);
+        }
+        result
+    }
+    fn observe_window(&mut self, target: &WindowTarget) -> Result<Observation, String> {
+        let started = Instant::now();
+        let result = self.inner.observe_window(target);
+        if let Some(t) = self.timing {
+            t.observed(started.elapsed().as_millis() as u64);
+        }
+        result
+    }
+    fn execute(&mut self, action: &Action, observation: &Observation) -> Result<WindowTarget, String> {
+        if let Some(t) = self.timing {
+            t.mark(timing::Stage::FirstAction);
+        }
+        self.inner.execute(action, observation)
+    }
+    fn release_keys(&mut self) {
+        self.inner.release_keys()
+    }
+    fn ui_changed_since(&self, observation: &Observation) -> bool {
+        self.inner.ui_changed_since(observation)
+    }
 }
 #[derive(Clone, Copy)]
 pub struct Limits {
@@ -49,8 +95,12 @@ pub fn run_task(
     original: WindowTarget,
     limits: Limits,
 ) -> Result<String, String> {
-    let result = run_inner(brain, desktop, control, transcript, original, limits);
-    desktop.release_keys();
+    let mut timed = TimedDesktop {
+        inner: desktop,
+        timing: control.timing(),
+    };
+    let result = run_inner(brain, &mut timed, control, transcript, original, limits);
+    timed.release_keys();
     result
 }
 fn run_inner(
@@ -87,7 +137,18 @@ fn run_inner(
             steps,
         );
         turns += 1;
-        let decision = match brain.decide(transcript, &original, &apps, &observation, &history) {
+        if brain.uses_model() {
+            if let Some(t) = control.timing() {
+                t.ai_call();
+            }
+        }
+        let decided = brain.decide(transcript, &original, &apps, &observation, &history);
+        if brain.uses_model() {
+            if let Some(t) = control.timing() {
+                t.mark(timing::Stage::FirstToken);
+            }
+        }
+        let decision = match decided {
             Ok(d) => {
                 provider_retries = 0;
                 d
@@ -336,6 +397,93 @@ fn run_inner(
     }
 }
 
+/// Runs a locally recognised command (no AI call). `switch_target` is the
+/// window resolved for `SwitchTo`.
+pub fn run_instant(
+    desktop: &mut dyn Desktop,
+    control: &dyn TaskControl,
+    command: &instant::InstantCommand,
+    original: WindowTarget,
+    switch_target: Option<WindowTarget>,
+) -> Result<String, String> {
+    use instant::InstantCommand as C;
+    let mut d = TimedDesktop {
+        inner: desktop,
+        timing: control.timing(),
+    };
+    let result = (|| {
+        if control.cancelled() {
+            return Err("Cancelled".to_string());
+        }
+        let label = command.label();
+        control.update("executing", &label, None, 0);
+        let observation = match command {
+            C::Scroll { .. } | C::Keys { .. } | C::Type(_) | C::Window(_) => {
+                d.observe_window(&original)?
+            }
+            _ => Observation {
+                id: 0,
+                window: original.clone(),
+                bounds: Bounds {
+                    x: 0,
+                    y: 0,
+                    width: 0,
+                    height: 0,
+                },
+                scale: 1.0,
+                controls: vec![],
+                accessibility_error: None,
+                screenshot: None,
+            },
+        };
+        let id = observation.id;
+        let action = match command {
+            C::OpenUrl(url) => Action::OpenUrl { url: url.clone() },
+            C::OpenFolder(folder) => Action::OpenFolder {
+                folder: folder.clone(),
+            },
+            C::Scroll { dx, dy } => Action::Scroll {
+                observation_id: id,
+                dx: *dx,
+                dy: *dy,
+            },
+            C::Keys { keys, .. } => Action::Key {
+                observation_id: id,
+                keys: keys.clone(),
+            },
+            C::Type(text) => Action::TypeText {
+                observation_id: id,
+                control_id: None,
+                text: text.clone(),
+            },
+            C::Window(command) => Action::WindowCommand {
+                observation_id: id,
+                command: command.clone(),
+            },
+            C::SwitchTo(name) => Action::FocusWindow {
+                window: switch_target
+                    .clone()
+                    .ok_or_else(|| format!("No open window matches {name}"))?,
+            },
+            C::Repeat => return Err("Nothing recent to repeat".into()),
+        };
+        if control.cancelled() {
+            return Err("Cancelled".into());
+        }
+        control.record_action(&action);
+        let target = d.execute(&action, &observation)?;
+        let done = match command {
+            C::Type(_) => "Typed the text".to_string(),
+            C::SwitchTo(_) => format!("Switched to {}", target.title),
+            _ => label.trim_end_matches("ing").to_string(),
+        };
+        control.update("completed", &label, None, 1);
+        Ok(done)
+    })();
+    d.release_keys();
+    result
+}
+
 fn requires_confirmation(action: &Action, observation: &Observation, declared: bool) -> bool {
     if !declared {
         return false;
@@ -434,7 +582,9 @@ fn rebind(action: &Action, old: &Observation, new: &Observation) -> Result<Actio
                 return Err("Approved window geometry changed".into());
             }
         }
-        Action::Key { observation_id, .. } => {
+        Action::Key { observation_id, .. }
+        | Action::Scroll { observation_id, .. }
+        | Action::WindowCommand { observation_id, .. } => {
             *observation_id = new.id;
         }
         _ => {}
@@ -449,19 +599,29 @@ struct TaskEntry {
 }
 pub struct Engine {
     app: tauri::AppHandle,
-    queue: mpsc::Sender<Job>,
+    queue: mpsc::Sender<Msg>,
     tasks: Mutex<Vec<TaskEntry>>,
     sequence: AtomicU64,
     capture: Mutex<Option<WindowTarget>>,
     recordings: Mutex<HashMap<String, WindowTarget>>,
+    /// When the push-to-talk key was last released: the origin of the next
+    /// recording's clocks.
+    speech_end: Mutex<Option<Instant>>,
+    timings: timing::RecentTimings,
 }
 pub type EngineHandle = Arc<Engine>;
+enum Msg {
+    Job(Job),
+    /// Start reading the target window while the user is still talking.
+    Prefetch(WindowTarget),
+}
 struct Job {
     id: u64,
     transcript: String,
     target: WindowTarget,
     replies: mpsc::Receiver<String>,
     cancel: Arc<AtomicBool>,
+    timing: Arc<timing::Timing>,
 }
 struct FixedBrain(Decision);
 impl Brain for FixedBrain {
@@ -476,9 +636,156 @@ impl Brain for FixedBrain {
         Ok(self.0.clone())
     }
 }
+
+/// State owned by the engine thread. The desktop (UI Automation, input) is
+/// created once and kept, so its COM setup and the window read started on
+/// hotkey press carry over into the task.
+struct Worker {
+    app: tauri::AppHandle,
+    catalog: catalog::AppCatalogHandle,
+    desktop: Option<desktop::NativeDesktop>,
+    /// Last repeatable instant command, for "again" / "more".
+    last_instant: Option<(instant::InstantCommand, Instant)>,
+}
+impl Worker {
+    fn desktop(&mut self, cancel: Arc<AtomicBool>) -> Result<&mut desktop::NativeDesktop, String> {
+        if self.desktop.is_none() {
+            self.desktop = Some(desktop::NativeDesktop::new(Vec::new(), cancel.clone())?);
+        }
+        let desktop = self.desktop.as_mut().unwrap();
+        desktop.set_cancel(cancel);
+        Ok(desktop)
+    }
+    fn prefetch(&mut self, target: &WindowTarget) {
+        let started = Instant::now();
+        match self.desktop(Arc::new(AtomicBool::new(false))) {
+            Ok(desktop) => match desktop.prefetch(target) {
+                Ok(count) => log::info!(
+                    "pre-read {count} elements of '{}' in {} ms",
+                    target.title,
+                    started.elapsed().as_millis()
+                ),
+                Err(e) => log::debug!("pre-read of target window skipped: {e}"),
+            },
+            Err(e) => log::warn!("desktop unavailable for pre-read: {e}"),
+        }
+    }
+    fn run(&mut self, engine: EngineHandle, job: Job) {
+        let control = LiveControl {
+            engine: engine.clone(),
+            id: job.id,
+            cancel: job.cancel.clone(),
+            replies: Mutex::new(job.replies),
+            timing: job.timing.clone(),
+        };
+        let app = self.app.clone();
+        let catalog = self.catalog.clone();
+        let last_instant = self.last_instant.clone();
+        let mut new_instant = None;
+        let result = (|| {
+            if control.cancelled() {
+                return Err("Cancelled".into());
+            }
+            let config = config::load(&app)?;
+            control.update("starting", "Preparing", None, 0);
+            let apps = catalog.apps(&config.applications);
+            let desktop = self.desktop(job.cancel.clone())?;
+            desktop.set_apps(apps);
+            let mut route = intent::route(&job.transcript, &desktop.catalog());
+            job.timing.mark(timing::Stage::Route);
+            if let intent::Route::Instant(command) = &route {
+                let command = if *command == instant::InstantCommand::Repeat {
+                    match &last_instant {
+                        Some((c, at)) if at.elapsed() < Duration::from_secs(120) => c.clone(),
+                        _ => return Err("Nothing recent to repeat".into()),
+                    }
+                } else {
+                    command.clone()
+                };
+                let browser_only =
+                    matches!(&command, instant::InstantCommand::Keys { browser_only: true, .. });
+                let switch_target = match &command {
+                    instant::InstantCommand::SwitchTo(name) => {
+                        let windows: Vec<(WindowTarget, String)> = desktop::windows()
+                            .into_iter()
+                            .filter(|w| w.pid != std::process::id())
+                            .map(|w| {
+                                let path = desktop::process_path(w.pid);
+                                (w, path)
+                            })
+                            .collect();
+                        instant::pick_window(name, &windows).cloned()
+                    }
+                    _ => None,
+                };
+                let unresolved = matches!(&command, instant::InstantCommand::SwitchTo(_))
+                    && switch_target.is_none();
+                if (browser_only && !instant::is_browser(&desktop::process_path(job.target.pid)))
+                    || unresolved
+                {
+                    // Not applicable here (no browser in front, no such window):
+                    // let the AI work it out.
+                    route = intent::Route::Reasoning;
+                } else {
+                    job.timing.set_path("instant");
+                    let result =
+                        run_instant(desktop, &control, &command, job.target.clone(), switch_target);
+                    if result.is_ok() && command.repeatable() {
+                        new_instant = Some(command);
+                    }
+                    return result;
+                }
+            }
+            let mut brain: Box<dyn Brain> = match route {
+                intent::Route::Instant(_) => unreachable!("handled above"),
+                intent::Route::Dictate => {
+                    job.timing.set_path("dictation");
+                    Box::new(FixedBrain(Decision::Dictate))
+                }
+                intent::Route::LaunchApp(application) => {
+                    job.timing.set_path("launch");
+                    Box::new(FixedBrain(Decision::LaunchApp {
+                        app_id: application.id,
+                        app_name: application.name,
+                    }))
+                }
+                intent::Route::Reasoning => {
+                    job.timing.set_path("classic");
+                    let ai = crate::ai_config::load(&app)?;
+                    if ai.provider == crate::ai_config::AiProvider::Jev {
+                        return Err("Jev supports classification only. Select a tool-capable provider in AI Provider settings".into());
+                    }
+                    crate::ai_config::api_key(ai.provider)?;
+                    Box::new(model::ProviderBrain { app: app.clone() })
+                }
+            };
+            run_task(
+                brain.as_mut(),
+                desktop,
+                &control,
+                &job.transcript,
+                job.target,
+                Limits::default(),
+            )
+        })();
+        if let Some(command) = new_instant {
+            self.last_instant = Some((command, Instant::now()));
+        }
+        let outcome = match &result {
+            Ok(_) => "completed",
+            Err(_) if control.cancelled() => "cancelled",
+            Err(_) => "failed",
+        };
+        if let Err(e) = &result {
+            control.update(outcome, e, None, usize::MAX)
+        }
+        engine.record_timing(job.timing.finish(outcome));
+    }
+}
+
 impl Engine {
     pub fn start(app: tauri::AppHandle, catalog: catalog::AppCatalogHandle) -> EngineHandle {
-        let (tx, rx) = mpsc::channel::<Job>();
+        let (tx, rx) = mpsc::channel::<Msg>();
         let engine = Arc::new(Self {
             app: app.clone(),
             queue: tx,
@@ -486,70 +793,77 @@ impl Engine {
             sequence: AtomicU64::new(chrono::Utc::now().timestamp_millis() as u64),
             capture: Mutex::new(None),
             recordings: Mutex::new(HashMap::new()),
+            speech_end: Mutex::new(None),
+            timings: timing::RecentTimings::default(),
         });
         let owner = Arc::downgrade(&engine);
         std::thread::spawn(move || {
-            for job in rx {
+            let mut worker = Worker {
+                app,
+                catalog,
+                desktop: None,
+                last_instant: None,
+            };
+            for msg in rx {
                 let Some(engine) = owner.upgrade() else { break };
-                let control = LiveControl {
-                    engine: engine.clone(),
-                    id: job.id,
-                    cancel: job.cancel.clone(),
-                    replies: Mutex::new(job.replies),
-                };
-                let result = (|| {
-                    if control.cancelled() {
-                        return Err("Cancelled".into());
-                    }
-                    let config = config::load(&app)?;
-                    control.update("starting", "Preparing", None, 0);
-                    let apps = catalog.apps(&config.applications);
-                    let mut desktop = desktop::NativeDesktop::new(apps, job.cancel.clone())?;
-                    let route = intent::route(&job.transcript, &desktop.catalog());
-                    let mut brain: Box<dyn Brain> = match route {
-                        intent::Route::Dictate => Box::new(FixedBrain(Decision::Dictate)),
-                        intent::Route::LaunchApp(application) => {
-                            Box::new(FixedBrain(Decision::LaunchApp {
-                                app_id: application.id,
-                                app_name: application.name,
-                            }))
-                        }
-                        intent::Route::Reasoning => {
-                            let ai = crate::ai_config::load(&app)?;
-                            if ai.provider == crate::ai_config::AiProvider::Jev {
-                                return Err("Jev supports classification only. Select a tool-capable provider in AI Provider settings".into());
-                            }
-                            crate::ai_config::api_key(ai.provider)?;
-                            Box::new(model::ProviderBrain { app: app.clone() })
-                        }
-                    };
-                    run_task(
-                        brain.as_mut(),
-                        &mut desktop,
-                        &control,
-                        &job.transcript,
-                        job.target,
-                        Limits::default(),
-                    )
-                })();
-                if let Err(e) = result {
-                    control.update(
-                        if control.cancelled() {
-                            "cancelled"
-                        } else {
-                            "failed"
-                        },
-                        &e,
-                        None,
-                        usize::MAX,
-                    )
+                match msg {
+                    Msg::Prefetch(target) => worker.prefetch(&target),
+                    Msg::Job(job) => worker.run(engine, job),
                 }
             }
         });
         engine
     }
+    fn record_timing(&self, record: timing::TimingRecord) {
+        log::info!(
+            "request timing task={} path={} outcome={} transcript_ms={:?} first_action_ms={:?} done_ms={:?} ai_calls={} observe_count={} elements_read_ms={}",
+            record.task_id,
+            record.path,
+            record.outcome,
+            record.transcript_ms,
+            record.first_action_ms,
+            record.done_ms,
+            record.ai_calls,
+            record.observe_count,
+            record.elements_read_ms
+        );
+        if let Ok(dir) = self.app.path().app_data_dir() {
+            if let Ok(mut f) = std::fs::OpenOptions::new()
+                .create(true)
+                .append(true)
+                .open(dir.join("engine-events.jsonl"))
+            {
+                let _ = writeln!(
+                    f,
+                    "{}",
+                    serde_json::json!({"task_id":record.task_id,"timing":&record,"at":chrono::Utc::now().to_rfc3339()})
+                );
+            }
+        }
+        self.timings.push(record);
+    }
+    /// Recent request clocks (newest last) and their per-path medians.
+    pub fn timings(&self) -> (Vec<timing::TimingRecord>, Vec<timing::TimingSummary>) {
+        (self.timings.all(), self.timings.summary())
+    }
+    /// Push-to-talk released: the user finished speaking.
+    pub fn mark_speech_end(&self) {
+        *self.speech_end.lock().unwrap() = Some(Instant::now());
+    }
+    /// Push-to-talk pressed: remember the target window, and warm up while
+    /// the user talks — read the window's elements and open a connection to
+    /// the AI provider.
     pub fn capture_target(&self) {
-        *self.capture.lock().unwrap() = desktop::foreground();
+        let target = desktop::foreground();
+        *self.capture.lock().unwrap() = target.clone();
+        if let Some(target) = target {
+            if target.pid != std::process::id() {
+                let _ = self.queue.send(Msg::Prefetch(target));
+            }
+        }
+        if let Ok(ai) = crate::ai_config::load(&self.app) {
+            http::preconnect(ai.provider);
+        }
     }
     pub fn associate_recording(&self, path: String) {
         if let Some(target) = self
@@ -574,13 +888,30 @@ impl Engine {
             .remove(path)
             .or_else(desktop::foreground)
             .ok_or("No target application window")?;
-        self.submit(transcript, target)
+        let origin = self
+            .speech_end
+            .lock()
+            .unwrap()
+            .take()
+            .filter(|t| t.elapsed() < Duration::from_secs(120))
+            .unwrap_or_else(Instant::now);
+        self.submit_at(transcript, target, origin)
     }
     pub fn submit(&self, transcript: String, target: WindowTarget) -> Result<u64, String> {
+        self.submit_at(transcript, target, Instant::now())
+    }
+    fn submit_at(
+        &self,
+        transcript: String,
+        target: WindowTarget,
+        origin: Instant,
+    ) -> Result<u64, String> {
         if transcript.trim().is_empty() {
             return Err("Empty instruction".into());
         }
         let id = self.sequence.fetch_add(1, Ordering::SeqCst);
+        let timing = Arc::new(timing::Timing::new(id, origin));
+        timing.mark(timing::Stage::Transcript);
         let (tx, rx) = mpsc::channel();
         let cancel = Arc::new(AtomicBool::new(false));
         let snapshot = TaskSnapshot {
@@ -598,13 +929,14 @@ impl Engine {
         });
         let _ = self.app.emit("engine-task", snapshot);
         self.queue
-            .send(Job {
+            .send(Msg::Job(Job {
                 id,
                 transcript,
                 target,
                 replies: rx,
                 cancel,
-            })
+                timing,
+            }))
             .map_err(|_| "Engine worker stopped".to_string())?;
         Ok(id)
     }
@@ -657,8 +989,12 @@ struct LiveControl {
     id: u64,
     cancel: Arc<AtomicBool>,
     replies: Mutex<mpsc::Receiver<String>>,
+    timing: Arc<timing::Timing>,
 }
 impl TaskControl for LiveControl {
+    fn timing(&self) -> Option<&timing::Timing> {
+        Some(&self.timing)
+    }
     fn record_action(&self, action: &Action) {
         let serialized = serde_json::to_value(action).unwrap_or_default();
         if let Ok(dir) = self.engine.app.path().app_data_dir() {

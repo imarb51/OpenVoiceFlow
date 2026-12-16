@@ -765,3 +765,52 @@ fn flat_tools_decode_without_permissive_extra_arguments() {
     let response = json!({"choices":[{"message":{"tool_calls":[{"function":{"name":"unknown_command","arguments":"{}"}}]}}]});
     assert!(model::parse(crate::ai_config::AiProvider::Groq, response).is_err());
 }
+
+#[test]
+fn instant_commands_run_one_grounded_action_without_a_model() {
+    use instant::InstantCommand as C;
+    let cases: Vec<(C, fn(&Action) -> bool)> = vec![
+        (C::Scroll { dx: 0, dy: 5 }, |a| matches!(a, Action::Scroll { dy: 5, .. })),
+        (
+            C::Keys { keys: vec!["ctrl".into(), "t".into()], label: "New tab".into(), browser_only: true },
+            |a| matches!(a, Action::Key { keys, .. } if keys == &["ctrl", "t"]),
+        ),
+        (C::Type("Hello, World".into()), |a| matches!(a, Action::TypeText { text, control_id: None, .. } if text == "Hello, World")),
+        (C::OpenUrl("https://example.com".into()), |a| matches!(a, Action::OpenUrl { .. })),
+        (C::OpenFolder("downloads".into()), |a| matches!(a, Action::OpenFolder { .. })),
+        (C::Window("maximize".into()), |a| matches!(a, Action::WindowCommand { .. })),
+    ];
+    for (command, expected) in cases {
+        let mut d = FakeDesktop::new();
+        let c = ControlStub::new();
+        run_instant(&mut d, &c, &command, target(), None).unwrap();
+        assert_eq!(d.actions.len(), 1, "{command:?}");
+        assert!(expected(&d.actions[0]), "{command:?} -> {:?}", d.actions[0]);
+        assert!(d.released);
+        assert_eq!(c.statuses.borrow().last().unwrap(), "completed");
+        assert_eq!(c.pauses.get(), 0);
+    }
+    // Typed text targets the current observation, never a stale one.
+    let mut d = FakeDesktop::new();
+    run_instant(&mut d, &ControlStub::new(), &C::Type("x".into()), target(), None).unwrap();
+    assert_eq!(d.text, "x");
+}
+
+#[test]
+fn instant_switch_requires_a_resolved_window_and_cancel_stops_it() {
+    use instant::InstantCommand as C;
+    let mut d = FakeDesktop::new();
+    let err = run_instant(&mut d, &ControlStub::new(), &C::SwitchTo("spotify".into()), target(), None)
+        .unwrap_err();
+    assert!(err.contains("spotify"));
+    assert!(d.actions.is_empty());
+    let other = WindowTarget { handle: 9, pid: 99, title: "Spotify".into() };
+    run_instant(&mut d, &ControlStub::new(), &C::SwitchTo("spotify".into()), target(), Some(other.clone()))
+        .unwrap();
+    assert!(matches!(&d.actions[0], Action::FocusWindow { window } if *window == other));
+    let c = ControlStub::new();
+    c.cancel.store(true, Ordering::SeqCst);
+    let mut d = FakeDesktop::new();
+    assert!(run_instant(&mut d, &c, &C::Scroll { dx: 0, dy: 1 }, target(), None).is_err());
+    assert!(d.actions.is_empty());
+}

@@ -1,4 +1,5 @@
-use super::types::*;
+use super::{application_matches_process, screen_point};
+use crate::engine::types::*;
 use crate::injection::{ClipboardPasteInjector, TextInjector};
 use enigo::{Axis, Button, Coordinate, Direction, Enigo, Key, Keyboard, Mouse, Settings};
 use std::{
@@ -94,17 +95,6 @@ pub(crate) fn process_path(pid: u32) -> String {
     }
 }
 
-/// Installed applications plus the user's registered executables. Runs the
-/// (slow) PowerShell inventory; the engine uses `catalog::AppCatalog`, which
-/// caches this, instead of calling it per task.
-pub fn discover(custom: &[Application]) -> Vec<Application> {
-    let installed = discover_installed().unwrap_or_else(|e| {
-        log::error!("application discovery failed: {e}");
-        Vec::new()
-    });
-    merge_custom(installed, custom)
-}
-
 /// Scans Start Menu shortcuts, App Paths registrations and packaged apps.
 pub fn discover_installed() -> Result<Vec<Application>, String> {
     use std::os::windows::process::CommandExt;
@@ -136,24 +126,47 @@ pub fn discover_installed() -> Result<Vec<Application>, String> {
     Ok(apps)
 }
 
-/// Adds user-registered executables to an installed-application list.
-pub fn merge_custom(mut apps: Vec<Application>, custom: &[Application]) -> Vec<Application> {
-    apps.extend_from_slice(custom);
-    apps.sort_by(|a, b| a.name.cmp(&b.name));
-    apps.dedup_by(|a, b| a.id == b.id);
-    apps
-}
-
 pub struct NativeDesktop {
     automation: IUIAutomation,
+    /// Batched property reads for a whole subtree in one cross-process call.
+    cache_request: IUIAutomationCacheRequest,
     controls: HashMap<String, IUIAutomationElement>,
     apps: Vec<Application>,
     sequence: u64,
     input: Enigo,
     cancelled: Arc<AtomicBool>,
     observed_at: Instant,
+    /// Latest full observation, reusable while the window has not changed.
+    last: Option<Observation>,
+    /// Structure-change subscription for the observed window.
+    watch: Option<Watch>,
     _com: ComApartment,
 }
+/// Set by UI Automation when the watched window's element tree changes.
+struct Watch {
+    handle: i64,
+    root: IUIAutomationElement,
+    handler: IUIAutomationStructureChangedEventHandler,
+    changed: Arc<AtomicBool>,
+}
+#[windows::core::implement(IUIAutomationStructureChangedEventHandler)]
+struct ChangeFlag(Arc<AtomicBool>);
+impl IUIAutomationStructureChangedEventHandler_Impl for ChangeFlag_Impl {
+    fn HandleStructureChangedEvent(
+        &self,
+        _sender: windows::core::Ref<'_, IUIAutomationElement>,
+        _change: StructureChangeType,
+        _runtime_id: *const SAFEARRAY,
+    ) -> windows::core::Result<()> {
+        self.0.store(true, Ordering::SeqCst);
+        Ok(())
+    }
+}
+/// How long a reused observation (for example the one read while the user
+/// was still speaking) stays valid when nothing changed.
+const REUSE_WINDOW: Duration = Duration::from_secs(20);
+/// Upper bound on elements read per observation.
+const MAX_ELEMENTS: i32 = 1500;
 struct ComApartment;
 impl Drop for ComApartment {
     fn drop(&mut self) {
@@ -177,17 +190,208 @@ impl NativeDesktop {
                 let _ = v2.SetConnectionTimeout(2000);
                 let _ = v2.SetTransactionTimeout(3000);
             }
+            let cache_request = automation.CreateCacheRequest().map_err(|e| e.to_string())?;
+            for property in [
+                UIA_NamePropertyId,
+                UIA_ControlTypePropertyId,
+                UIA_BoundingRectanglePropertyId,
+                UIA_IsOffscreenPropertyId,
+                UIA_IsPasswordPropertyId,
+                UIA_IsEnabledPropertyId,
+                UIA_ValueValuePropertyId,
+                UIA_ValueIsReadOnlyPropertyId,
+                UIA_IsValuePatternAvailablePropertyId,
+            ] {
+                cache_request.AddProperty(property).map_err(|e| e.to_string())?;
+            }
+            cache_request
+                .AddPattern(UIA_ValuePatternId)
+                .map_err(|e| e.to_string())?;
+            cache_request
+                .SetTreeFilter(&automation.ControlViewCondition().map_err(|e| e.to_string())?)
+                .map_err(|e| e.to_string())?;
             Ok(Self {
                 automation,
+                cache_request,
                 controls: HashMap::new(),
                 apps,
                 sequence: 0,
                 input: Enigo::new(&Settings::default()).map_err(|e| e.to_string())?,
                 cancelled,
                 observed_at: Instant::now(),
+                last: None,
+                watch: None,
                 _com: apartment,
             })
         }
+    }
+    /// Uses this task's cancel flag for focus waits and input.
+    pub fn set_cancel(&mut self, cancelled: Arc<AtomicBool>) {
+        self.cancelled = cancelled;
+    }
+    pub fn set_apps(&mut self, apps: Vec<Application>) {
+        self.apps = apps;
+    }
+    /// Reads the target window ahead of the task (on hotkey press). The next
+    /// `observe` of the same window reuses it if the window did not change.
+    /// Returns the number of elements read.
+    pub fn prefetch(&mut self, w: &WindowTarget) -> Result<usize, String> {
+        if w.pid == std::process::id() {
+            return Err("own window".into());
+        }
+        let observation = self.read(w, false)?;
+        Ok(observation.controls.len())
+    }
+    /// True when the window may differ from the last observation: no change
+    /// subscription, a structure-change event since, or a different window.
+    fn changed_since(&self, o: &Observation) -> bool {
+        match &self.watch {
+            Some(watch) => watch.handle != o.window.handle || watch.changed.load(Ordering::SeqCst),
+            None => true,
+        }
+    }
+    /// Subscribes to element-tree changes of `w`, replacing an earlier window's
+    /// subscription. Without one every observation is a fresh read.
+    unsafe fn watch(&mut self, w: &WindowTarget, root: &IUIAutomationElement) {
+        if self.watch.as_ref().is_some_and(|watch| watch.handle == w.handle) {
+            if let Some(watch) = &self.watch {
+                watch.changed.store(false, Ordering::SeqCst);
+            }
+            return;
+        }
+        if let Some(old) = self.watch.take() {
+            let _ = self
+                .automation
+                .RemoveStructureChangedEventHandler(&old.root, &old.handler);
+        }
+        let changed = Arc::new(AtomicBool::new(false));
+        let handler: IUIAutomationStructureChangedEventHandler = ChangeFlag(changed.clone()).into();
+        match self.automation.AddStructureChangedEventHandler(
+            root,
+            TreeScope_Subtree,
+            None,
+            &handler,
+        ) {
+            Ok(()) => {
+                self.watch = Some(Watch {
+                    handle: w.handle,
+                    root: root.clone(),
+                    handler,
+                    changed,
+                })
+            }
+            Err(e) => log::debug!("UI change events unavailable for '{}': {e}", w.title),
+        }
+    }
+    /// Full accessibility read of `w` in one batched call (cache request).
+    fn read(&mut self, w: &WindowTarget, screenshot: bool) -> Result<Observation, String> {
+        self.focus(w)?;
+        self.sequence += 1;
+        self.controls.clear();
+        self.last = None;
+        let b = bounds(w)?;
+        if w.pid == std::process::id() {
+            return Ok(Observation{id:self.sequence,window:w.clone(),bounds:b,scale:1.0,controls:vec![],accessibility_error:Some("OpenVoiceFlow's own settings are excluded to protect stored credentials. Open or focus the requested external application.".into()),screenshot:None});
+        }
+        let mut controls = Vec::new();
+        let mut error = None;
+        unsafe {
+            let result = (|| -> windows::core::Result<()> {
+                let root = self.automation.ElementFromHandle(hwnd(w))?;
+                // Subscribe before reading so a change during the read is not missed.
+                self.watch(w, &root);
+                // Control view skips purely structural elements.
+                let elements = root.FindAllBuildCache(
+                    TreeScope_Subtree,
+                    &self.automation.ControlViewCondition()?,
+                    &self.cache_request,
+                )?;
+                let mut text_reads = 0;
+                for i in 0..elements.Length()?.min(MAX_ELEMENTS) {
+                    let c = elements.GetElement(i)?;
+                    if c.CachedIsPassword().unwrap_or(BOOL(1)).as_bool()
+                        || c.CachedIsOffscreen().unwrap_or(BOOL(1)).as_bool()
+                    {
+                        continue;
+                    }
+                    let r = rect(c.CachedBoundingRectangle().unwrap_or_default());
+                    if r.width <= 0 || r.height <= 0 {
+                        continue;
+                    }
+                    let id = format!("{}:{}", self.sequence, i);
+                    let value = c
+                        .GetCachedPatternAs::<IUIAutomationValuePattern>(UIA_ValuePatternId)
+                        .ok();
+                    let name = c.CachedName().unwrap_or_default().to_string();
+                    let role = c.CachedControlType().unwrap_or_default().0;
+                    let mut text = value
+                        .as_ref()
+                        .and_then(|p| p.CachedValue().ok())
+                        .map(|s| s.to_string())
+                        .filter(|s| !s.is_empty());
+                    // Document text is not cacheable; read it live for the
+                    // first few documents/edits only.
+                    if text.is_none() && (role == 50030 || role == 50004) && text_reads < 3 {
+                        text_reads += 1;
+                        text = c
+                            .GetCurrentPatternAs::<IUIAutomationTextPattern>(UIA_TextPatternId)
+                            .ok()
+                            .and_then(|p| p.DocumentRange().ok())
+                            .and_then(|r| r.GetText(4000).ok())
+                            .map(|s| s.to_string());
+                    }
+                    controls.push(Control {
+                        id: id.clone(),
+                        name: name.chars().take(400).collect(),
+                        role: format!("{role}"),
+                        bounds: r,
+                        editable: role == 50004
+                            || role == 50030
+                            || value
+                                .as_ref()
+                                .is_some_and(|v| v.CachedIsReadOnly().is_ok_and(|b| !b.as_bool())),
+                        value: text.map(|s| s.chars().take(4000).collect()),
+                    });
+                    self.controls.insert(id, c);
+                }
+                Ok(())
+            })();
+            if let Err(e) = result {
+                error = Some(e.to_string());
+            }
+        }
+        self.observed_at = Instant::now();
+        let observation = Observation {
+            id: self.sequence,
+            window: unsafe { target(hwnd(w))? },
+            bounds: b.clone(),
+            scale: unsafe { GetDpiForWindow(hwnd(w)) as f64 / 96.0 },
+            controls,
+            accessibility_error: error,
+            screenshot: if screenshot { Some(capture(&b)?) } else { None },
+        };
+        if observation.accessibility_error.is_none() {
+            self.last = Some(observation.clone());
+        }
+        Ok(observation)
+    }
+    /// After opening something: the window that came to the front, if one
+    /// did within a moment, else the previous target.
+    fn wait_for_new_foreground(
+        &self,
+        before: Option<WindowTarget>,
+        fallback: &WindowTarget,
+    ) -> WindowTarget {
+        let deadline = Instant::now() + Duration::from_secs(3);
+        while Instant::now() < deadline && !self.cancelled.load(Ordering::SeqCst) {
+            if let Some(now) = foreground() {
+                if before.as_ref().is_none_or(|b| b.handle != now.handle) && !now.title.is_empty() {
+                    return now;
+                }
+            }
+            std::thread::sleep(Duration::from_millis(50));
+        }
+        fallback.clone()
     }
     fn focus(&self, w: &WindowTarget) -> Result<(), String> {
         if self.cancelled.load(Ordering::SeqCst) {
@@ -250,6 +454,11 @@ impl NativeDesktop {
         if unsafe { rect(c.CurrentBoundingRectangle().map_err(|e| e.to_string())?) } != old.bounds {
             return Err("Control moved; observe again".into());
         }
+        // Same place, different element (for example a re-rendered list).
+        let name = unsafe { c.CurrentName() }.map(|n| n.to_string()).unwrap_or_default();
+        if name.chars().take(400).collect::<String>() != old.name {
+            return Err("Control changed; observe again".into());
+        }
         if unsafe { c.CurrentIsPassword().unwrap_or(BOOL(1)).as_bool() } {
             return Err("Password fields require manual input".into());
         }
@@ -261,83 +470,52 @@ impl Desktop for NativeDesktop {
         self.apps.clone()
     }
     fn observe(&mut self, w: &WindowTarget, screenshot: bool) -> Result<Observation, String> {
+        // Reuse the previous read (often the one taken while the user was
+        // speaking) when it is recent, for the same window, nothing has been
+        // executed since, and UI Automation reported no change.
+        if !screenshot {
+            if let Some(last) = self.last.clone() {
+                if last.window.handle == w.handle
+                    && last.window.pid == w.pid
+                    && last.id == self.sequence
+                    && self.observed_at.elapsed() < REUSE_WINDOW
+                    && !self.changed_since(&last)
+                    && bounds(w).is_ok_and(|b| b == last.bounds)
+                {
+                    self.focus(w)?;
+                    self.observed_at = Instant::now();
+                    return Ok(last);
+                }
+            }
+        }
+        self.read(w, screenshot)
+    }
+    fn observe_window(&mut self, w: &WindowTarget) -> Result<Observation, String> {
         self.focus(w)?;
         self.sequence += 1;
         self.controls.clear();
+        self.last = None;
         let b = bounds(w)?;
-        if w.pid == std::process::id() {
-            return Ok(Observation{id:self.sequence,window:w.clone(),bounds:b,scale:1.0,controls:vec![],accessibility_error:Some("OpenVoiceFlow's own settings are excluded to protect stored credentials. Open or focus the requested external application.".into()),screenshot:None});
-        }
-        let mut controls = Vec::new();
-        let mut error = None;
-        unsafe {
-            let result = (|| -> windows::core::Result<()> {
-                let root = self.automation.ElementFromHandle(hwnd(w))?;
-                let elements =
-                    root.FindAll(TreeScope_Subtree, &self.automation.CreateTrueCondition()?)?;
-                for i in 0..elements.Length()?.min(1500) {
-                    let c = elements.GetElement(i)?;
-                    if c.CurrentIsPassword().unwrap_or(BOOL(1)).as_bool()
-                        || c.CurrentIsOffscreen().unwrap_or(BOOL(1)).as_bool()
-                    {
-                        continue;
-                    }
-                    let r = rect(c.CurrentBoundingRectangle().unwrap_or_default());
-                    if r.width <= 0 || r.height <= 0 {
-                        continue;
-                    }
-                    let id = format!("{}:{}", self.sequence, i);
-                    let value = c
-                        .GetCurrentPatternAs::<IUIAutomationValuePattern>(UIA_ValuePatternId)
-                        .ok();
-                    let name = c.CurrentName().unwrap_or_default().to_string();
-                    let text = value
-                        .as_ref()
-                        .and_then(|p| p.CurrentValue().ok())
-                        .map(|s| s.to_string())
-                        .or_else(|| {
-                            c.GetCurrentPatternAs::<IUIAutomationTextPattern>(UIA_TextPatternId)
-                                .ok()
-                                .and_then(|p| p.DocumentRange().ok())
-                                .and_then(|r| r.GetText(4000).ok())
-                                .map(|s| s.to_string())
-                        });
-                    let role = c.CurrentControlType().unwrap_or_default().0;
-                    controls.push(Control {
-                        id: id.clone(),
-                        name: name.chars().take(400).collect(),
-                        role: format!("{role}"),
-                        bounds: r,
-                        editable: role == 50004
-                            || role == 50030
-                            || value
-                                .as_ref()
-                                .is_some_and(|v| v.CurrentIsReadOnly().is_ok_and(|b| !b.as_bool())),
-                        value: text.map(|s| s.chars().take(4000).collect()),
-                    });
-                    self.controls.insert(id, c);
-                }
-                Ok(())
-            })();
-            if let Err(e) = result {
-                error = Some(e.to_string());
-            }
-        }
         self.observed_at = Instant::now();
         Ok(Observation {
             id: self.sequence,
             window: unsafe { target(hwnd(w))? },
-            bounds: b.clone(),
+            bounds: b,
             scale: unsafe { GetDpiForWindow(hwnd(w)) as f64 / 96.0 },
-            controls,
-            accessibility_error: error,
-            screenshot: if screenshot { Some(capture(&b)?) } else { None },
+            controls: vec![],
+            accessibility_error: None,
+            screenshot: None,
         })
+    }
+    fn ui_changed_since(&self, o: &Observation) -> bool {
+        o.id != self.sequence || self.changed_since(o)
     }
     fn execute(&mut self, a: &Action, o: &Observation) -> Result<WindowTarget, String> {
         if self.cancelled.load(Ordering::SeqCst) {
             return Err("Cancelled".into());
         }
+        // Whatever runs next may change the window: never reuse a read across it.
+        self.last = None;
         let map = |e: enigo::InputError| e.to_string();
         match a {
             Action::OpenApp { app_id } => {
@@ -418,6 +596,70 @@ impl Desktop for NativeDesktop {
                 }
             }
             Action::Observe { .. } | Action::FindControls { .. } => {}
+            Action::OpenUrl { url } => {
+                if crate::engine::instant::looks_like_url(url).as_deref() != Some(url.as_str()) {
+                    return Err("Only plain http(s) web addresses can be opened".into());
+                }
+                let before = foreground();
+                tauri_plugin_opener::open_url(url, None::<&str>).map_err(|e| e.to_string())?;
+                return Ok(self.wait_for_new_foreground(before, &o.window));
+            }
+            Action::OpenFolder { folder } => {
+                let path = known_folder(folder)?;
+                let before = foreground();
+                std::process::Command::new("explorer.exe")
+                    .arg(&path)
+                    .spawn()
+                    .map_err(|e| format!("Could not open {folder}: {e}"))?;
+                return Ok(self.wait_for_new_foreground(before, &o.window));
+            }
+            Action::Scroll {
+                observation_id,
+                dx,
+                dy,
+            } => {
+                self.check(*observation_id, o)?;
+                let (dx, dy) = ((*dx).clamp(-30, 30), (*dy).clamp(-30, 30));
+                // Wheel input goes to the window under the cursor: move it
+                // over the window only when it is elsewhere, then put it back.
+                let mut cursor = POINT::default();
+                let have_cursor = unsafe { GetCursorPos(&mut cursor) }.is_ok();
+                let b = &o.bounds;
+                let inside = have_cursor
+                    && cursor.x >= b.x
+                    && cursor.y >= b.y
+                    && cursor.x < b.x + b.width
+                    && cursor.y < b.y + b.height;
+                if !inside {
+                    self.input
+                        .move_mouse(b.x + b.width / 2, b.y + b.height / 2, Coordinate::Abs)
+                        .map_err(map)?;
+                }
+                if dy != 0 {
+                    self.input.scroll(dy, Axis::Vertical).map_err(map)?;
+                }
+                if dx != 0 {
+                    self.input.scroll(dx, Axis::Horizontal).map_err(map)?;
+                }
+                if !inside && have_cursor {
+                    let _ = self.input.move_mouse(cursor.x, cursor.y, Coordinate::Abs);
+                }
+            }
+            Action::WindowCommand {
+                observation_id,
+                command,
+            } => {
+                self.check(*observation_id, o)?;
+                let show = match command.as_str() {
+                    "minimize" => SW_MINIMIZE,
+                    "maximize" => SW_MAXIMIZE,
+                    "restore" => SW_RESTORE,
+                    _ => return Err("Unsupported window command".into()),
+                };
+                unsafe {
+                    let _ = ShowWindow(hwnd(&o.window), show);
+                }
+            }
             Action::TypeText {
                 observation_id,
                 control_id,
@@ -679,34 +921,16 @@ impl Desktop for NativeDesktop {
         }
     }
 }
-pub(crate) fn screen_point(bounds: &Bounds, x: i32, y: i32) -> Result<(i32, i32), String> {
-    if x < 0 || y < 0 || x >= bounds.width || y >= bounds.height {
-        return Err("Coordinates outside observed window".into());
-    }
-    Ok((bounds.x + x, bounds.y + y))
-}
-pub(crate) fn application_matches_process(app: &Application, process: &str) -> bool {
-    if process.is_empty() {
-        return false;
-    }
-    if app.executable.eq_ignore_ascii_case("explorer.exe") {
-        return app
-            .arguments
-            .first()
-            .and_then(|a| a.strip_prefix("shell:AppsFolder\\"))
-            .and_then(|id| id.split('_').next())
-            .is_some_and(|package| {
-                package.len() > 3
-                    && process
-                        .to_lowercase()
-                        .contains(&format!("\\{}", package.to_lowercase()))
-            });
-    }
-    process.eq_ignore_ascii_case(&app.executable)
-}
 impl Drop for NativeDesktop {
     fn drop(&mut self) {
         self.release_keys();
+        if let Some(watch) = self.watch.take() {
+            unsafe {
+                let _ = self
+                    .automation
+                    .RemoveStructureChangedEventHandler(&watch.root, &watch.handler);
+            }
+        }
     }
 }
 fn key(s: &str) -> Result<Key, String> {
@@ -727,6 +951,27 @@ fn key(s: &str) -> Result<Key, String> {
         "right" => Key::RightArrow,
         "home" => Key::Home,
         "end" => Key::End,
+        "pageup" => Key::PageUp,
+        "pagedown" => Key::PageDown,
+        "insert" => Key::Insert,
+        "capslock" => Key::CapsLock,
+        "printscreen" => Key::PrintScr,
+        "menu" => Key::Apps,
+        "plus" => Key::Unicode('+'),
+        "minus" => Key::Unicode('-'),
+        "comma" => Key::Unicode(','),
+        "f1" => Key::F1,
+        "f2" => Key::F2,
+        "f3" => Key::F3,
+        "f4" => Key::F4,
+        "f5" => Key::F5,
+        "f6" => Key::F6,
+        "f7" => Key::F7,
+        "f8" => Key::F8,
+        "f9" => Key::F9,
+        "f10" => Key::F10,
+        "f11" => Key::F11,
+        "f12" => Key::F12,
         _ => {
             let mut c = s.chars();
             let first = c.next().ok_or("Empty key")?;
@@ -736,6 +981,27 @@ fn key(s: &str) -> Result<Key, String> {
             Key::Unicode(first)
         }
     })
+}
+
+/// Path of a well-known user folder (follows OneDrive/folder redirection).
+fn known_folder(name: &str) -> Result<std::path::PathBuf, String> {
+    use windows::Win32::UI::Shell::*;
+    let id = match name {
+        "downloads" => FOLDERID_Downloads,
+        "documents" => FOLDERID_Documents,
+        "desktop" => FOLDERID_Desktop,
+        "pictures" => FOLDERID_Pictures,
+        "music" => FOLDERID_Music,
+        "videos" => FOLDERID_Videos,
+        "home" => FOLDERID_Profile,
+        _ => return Err("Unknown folder".into()),
+    };
+    unsafe {
+        let path = SHGetKnownFolderPath(&id, KNOWN_FOLDER_FLAG(0), None).map_err(|e| e.to_string())?;
+        let result = path.to_string().map_err(|e| e.to_string());
+        CoTaskMemFree(Some(path.0 as *const _));
+        Ok(std::path::PathBuf::from(result?))
+    }
 }
 
 fn capture(b: &Bounds) -> Result<String, String> {

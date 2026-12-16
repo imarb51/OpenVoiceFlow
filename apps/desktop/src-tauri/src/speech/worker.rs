@@ -65,6 +65,13 @@ pub fn spawn_worker(app: AppHandle, mut engine: impl SpeechEngine + 'static) -> 
 
     let worker_app = app.clone();
     thread::spawn(move || {
+        // Load the model now, not on the first request: that first request
+        // would otherwise wait 1–3 s for a 148 MB model to load.
+        let started = std::time::Instant::now();
+        match engine.initialize() {
+            Ok(()) => log::info!("speech model loaded in {} ms", started.elapsed().as_millis()),
+            Err(e) => log::warn!("speech model not preloaded (will retry on first use): {e}"),
+        }
         while let Ok(wav_path) = job_rx.recv() {
             let recording_path = wav_path.display().to_string();
             let _ = worker_app.emit(

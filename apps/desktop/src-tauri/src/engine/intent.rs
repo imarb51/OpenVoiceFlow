@@ -1,8 +1,11 @@
+use super::instant::{self, InstantCommand};
 use super::types::Application;
 
 pub enum Route {
     Dictate,
     LaunchApp(Application),
+    /// Handled locally without an AI call (scroll, shortcuts, URLs, ...).
+    Instant(InstantCommand),
     Reasoning,
 }
 
@@ -14,6 +17,10 @@ pub fn route(transcript: &str, apps: &[Application]) -> Route {
         if let Some(app) = find_exact_app(&query, apps) {
             return Route::LaunchApp(app.clone());
         }
+    }
+    let light = strip_polite_prefix(&light_normalize(transcript));
+    if let Some(command) = instant::parse(&light, transcript) {
+        return Route::Instant(command);
     }
     if starts_with_command_verb(&command) {
         Route::Reasoning
@@ -27,6 +34,22 @@ fn normalize(text: &str) -> String {
         .map(|c| {
             if c.is_alphanumeric() || c == '.' || c == '+' || c == '#' {
                 c.to_ascii_lowercase()
+            } else {
+                ' '
+            }
+        })
+        .collect::<String>()
+        .split_whitespace()
+        .collect::<Vec<_>>()
+        .join(" ")
+}
+
+/// Lowercase, keeping the punctuation that URLs and key chords need.
+fn light_normalize(text: &str) -> String {
+    text.chars()
+        .map(|c| {
+            if c.is_alphanumeric() || "./:-_?#=&%+@~".contains(c) {
+                c.to_lowercase().next().unwrap_or(c)
             } else {
                 ' '
             }
@@ -121,6 +144,20 @@ fn starts_with_command_verb(text: &str) -> bool {
         "save ",
         "create ",
         "go to ",
+        "visit ",
+        "show ",
+        "minimize ",
+        "maximize ",
+        "close the ",
+        "reply ",
+        "write ",
+        "fill ",
+        "add ",
+        "set ",
+        "turn ",
+        "mute ",
+        "unmute ",
+        "check ",
     ]
     .iter()
     .any(|verb| text.starts_with(verb))
@@ -261,6 +298,30 @@ mod tests {
         assert!(matches!(
             route("Click the Save button", &[]),
             Route::Reasoning
+        ));
+    }
+
+    #[test]
+    fn instant_commands_route_locally() {
+        assert!(matches!(
+            route("Hey, open youtube.com.", &[]),
+            Route::Instant(InstantCommand::OpenUrl(u)) if u == "https://youtube.com"
+        ));
+        assert!(matches!(
+            route("Scroll down, please.", &[]),
+            Route::Instant(InstantCommand::Scroll { dy: 5, .. })
+        ));
+        assert!(matches!(
+            route("Can you press Ctrl+Shift+T?", &[]),
+            Route::Instant(InstantCommand::Keys { .. })
+        ));
+        assert!(matches!(route("Copy that, see you soon.", &[]), Route::Dictate));
+        // An installed app with the exact name wins over a folder.
+        let apps = vec![app("Downloads", r"C:\Tools\downloads.exe")];
+        assert!(matches!(route("Open downloads", &apps), Route::LaunchApp(_)));
+        assert!(matches!(
+            route("Open downloads", &[]),
+            Route::Instant(InstantCommand::OpenFolder(_))
         ));
     }
 

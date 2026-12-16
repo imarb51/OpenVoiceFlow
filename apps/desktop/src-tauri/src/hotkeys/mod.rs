@@ -144,6 +144,7 @@ fn handle_shortcut_event(app: &AppHandle, event: ShortcutEvent) {
         ShortcutState::Released => {
             let mut recorder = recorder.lock().unwrap();
             if recorder.state() == RecordingState::Recording {
+                app.state::<crate::engine::EngineHandle>().mark_speech_end();
                 match recorder.stop() {
                     Ok(()) => tray::set_recording_icon(app, false),
                     Err(e) => log::error!("failed to stop recording: {e}"),
