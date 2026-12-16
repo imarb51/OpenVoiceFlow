@@ -1,8 +1,10 @@
 # OpenVoiceFlow redesign plan
 
-Status: Phase 1 in progress (CI, logging, health checks, setup screen,
-microphone choice and test, silent-audio handling, app catalog cache). Later
-phases are proposals.
+Status: Phase 1 (reliability: CI, logging, health checks, setup screen,
+microphone choice and test, silent-audio handling, app catalog cache) is done.
+**Phases 2–6 below are superseded by the speed-first redesign in
+[SPEED_ARCHITECTURE.md](SPEED_ARCHITECTURE.md)**, which reorders the work around
+latency. This document is kept for the overall goals and Phase 1 record.
 
 ## 1. Goal
 
