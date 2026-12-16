@@ -1,7 +1,9 @@
 # Speed-first architecture
 
-Status: proposal for review. Replaces phases 2–6 of
-[REDESIGN_PLAN.md](REDESIGN_PLAN.md); Phase 1 (reliability) is done.
+Status: **implemented (S0–S6)** on branch `claude/optimistic-hawking-fwawfi`;
+needs measuring on a real Windows laptop (Settings → Setup → Request speed).
+Replaces phases 2–6 of [REDESIGN_PLAN.md](REDESIGN_PLAN.md); Phase 1
+(reliability) is done. See [§8](#8-implementation-notes) for what was built.
 
 This redesign takes the ideas that make
 [Freefall](https://github.com/walidboulanouar/freefall) (MIT) fast and fits them
@@ -224,3 +226,27 @@ Ordered so every step ships on its own, is measured, and makes the next one easi
 
 Start with **S0 + S1**: they are small, low-risk, and give us real numbers from
 your laptop before the big S3 change.
+
+## 8. Implementation notes
+
+| Step | Where | Notes |
+|---|---|---|
+| S0 | `engine/timing.rs`, `engine/tests.rs` (speed benchmark), CI step summary | Each request logs `request timing …` and appends to `engine-events.jsonl`; Settings → Setup shows medians per path. |
+| S1 | `engine/http.rs`, `speech/worker.rs`, `engine/desktop/win.rs` | Whisper loads at start; one pooled HTTP client; the AI host is pre-connected and the target window read while the key is still held; UIA reads use one cached `FindAllBuildCache` call. |
+| S2 | `engine/instant.rs`, `engine/intent.rs` | Open URL/folder, scroll, keys (copy, undo, new tab, …), type, switch to window, minimize/maximize, "again". Commands that only make sense in a browser go to the AI elsewhere. |
+| S3 | `engine/planner.rs` | Line grammar in `PLANNER_INSTRUCTIONS`; lines run as they stream; re-plan with fresh elements after a mismatch; max 12 turns. Classic engine kept (Engine → Planner). |
+| S4 | `engine/decider.rs` | Offline rules by default; optional decision model (any provider, or Jev System One). Errors mean "ask the user" for risk and "offline rules" for done. |
+| S5 | `speech/vad.rs`, `audio/mod.rs`, `speech/worker.rs`, `speech/cloud.rs` | Audio kept in memory; a pause while the key is held triggers early transcription, reused on release if nothing was said after it; silence trimmed before Whisper. Fast voice (OpenAI/Groq) is opt-in and falls back to Whisper. |
+| S6 | `engine/desktop/win.rs` (UIA structure-changed events), `voice_out.rs` | Cached observations reused until the window changes (max 20 s). Replies spoken with the Windows SAPI voice when Engine → Speak replies is on; the shortcut stops speech. |
+
+Benchmark (fake model 150 ms per call, observe 25 ms; CI runs it on every push):
+
+| Path | First action | Done | AI calls |
+|---|---|---|---|
+| Classic engine, 3-step task | 175 ms | 711 ms | 4 |
+| Streaming planner, same task | 186 ms | 278 ms | 1 |
+| Instant command | — | 3 ms | 0 |
+
+Not verified yet on hardware: SAPI voice, UIA change events, early
+transcription timings and fast voice against the real APIs. CI type-checks
+and tests the Windows build; these need a manual run on a laptop.

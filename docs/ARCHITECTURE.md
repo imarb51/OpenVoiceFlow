@@ -334,10 +334,15 @@ The subsequent action-engine implementation adds model planning, Windows
 application context, and optional screenshot-based vision. Audio remains local.
 There is no model-facing shell-execution tool.
 
-Out of scope for now (deferred to later phases): VAD, real-time streaming
+**Speed redesign (S0–S6) — implemented.** Stage clocks, warm-up, instant
+command grammar, streaming line planner, decider lane, VAD with early
+transcription, opt-in cloud fast voice, UIA change-driven observation and
+spoken replies. Details in [SPEED_ARCHITECTURE.md](SPEED_ARCHITECTURE.md).
+
+Out of scope for now (deferred to later phases): real-time streaming
 transcription, a real model manager UI (switch/re-download/delete models),
-functional input-device selection, history database beyond `.txt` sidecars,
-custom vocabulary, multi-language, packaging/installers, CI, and
+history database beyond `.txt` sidecars,
+custom vocabulary, multi-language, and
 macOS/Linux verification (development has been Windows-only since Phase 1).
 
 Next: real-time streaming transcription + further Settings features.

@@ -32,6 +32,16 @@ sent to an optional vision model when needed.
 - **LLM action engine** — discover/open/focus applications, type text, send
   keyboard shortcuts, and move/click/scroll the pointer. The model observes
   results after each step; common direct app launches use a local fast path.
+- **Speed-first pipeline** — common commands ("open youtube.com", "scroll
+  down", "new tab", "switch to Excel") run instantly without AI; AI tasks use
+  a streaming planner that acts while the model is still writing; Whisper
+  transcribes during pauses while you still hold the key. Settings → Setup
+  shows how fast recent requests were. See
+  [docs/SPEED_ARCHITECTURE.md](docs/SPEED_ARCHITECTURE.md).
+- **Spoken replies (optional)** — answers and results read aloud with the
+  offline Windows voice; press the shortcut to stop.
+- **Fast voice (optional, off by default)** — send recordings to OpenAI or
+  Groq transcription instead of local Whisper, for slow computers.
 - **Engine task controls** — view queued/running tasks, cancel, answer questions,
   approve consequential actions, and resume after manual login.
 
